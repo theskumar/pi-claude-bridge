@@ -196,6 +196,21 @@ function resolveModel(input: string) {
 	return _resolveModel(MODELS, input);
 }
 
+// Claude Code sends rate_limit_info.resetsAt as unix *seconds*, so passing it
+// straight to `new Date()` dated a Sep 1 reset to Jan 21 1970 and printed that
+// day's local time as if it were tonight. Seconds-vs-milliseconds is decided by
+// magnitude: any plausible reset in seconds is far below the ms epoch of the
+// date this shipped. A same-day reset shows a time, anything later shows the date
+// too, since "resets at 10:13 PM" is actively misleading for a monthly bucket.
+export function formatResetsAt(resetsAt: unknown, now: Date = new Date()): string {
+	if (typeof resetsAt !== "number" || !Number.isFinite(resetsAt) || resetsAt <= 0) return "at an unknown time";
+	const date = new Date(resetsAt < 1e11 ? resetsAt * 1000 : resetsAt);
+	if (Number.isNaN(date.getTime())) return "at an unknown time";
+	return date.toDateString() === now.toDateString()
+		? `at ${date.toLocaleTimeString()}`
+		: `${date.toLocaleDateString()} at ${date.toLocaleTimeString()}`;
+}
+
 // --- Error handling ---
 
 function errorMessage(err: unknown): string {
@@ -506,7 +521,7 @@ function resultErrorText(message: SDKMessage): string | undefined {
  *  straight to fallback instead of retrying a limit that resets in hours (issue #183). */
 function describeRateLimitFailure(rejection: { rateLimitType?: string; resetsAt?: number }, failure: string): string {
 	const kind = rejection.rateLimitType ? ` (${rejection.rateLimitType})` : "";
-	const resets = rejection.resetsAt ? ` — resets ${new Date(rejection.resetsAt * 1000).toLocaleTimeString()}` : ""; // resetsAt: Unix seconds (unit undocumented in the SDK; observed)
+	const resets = rejection.resetsAt ? ` — resets ${formatResetsAt(rejection.resetsAt)}` : "";
 	return `Claude quota exceeded — rate limit${kind}${resets}: ${failure}`;
 }
 
@@ -1639,12 +1654,10 @@ async function consumeQuery(
 				// window's warnings fire even if it opens straight into allowed_warning.
 				queryCtx.lastRateLimitWarnStep = null;
 				queryCtx.lastRateLimitWarnThreshold = undefined;
-				// resetsAt is Unix seconds, not milliseconds.
-				const resetsAt = info.resetsAt ? new Date(info.resetsAt * 1000).toLocaleTimeString() : "unknown";
 				// isUsingOverage: the plan limit is hit but Extra Usage is serving (and billing) requests.
 				piUI?.notify(info.isUsingOverage
-					? `Claude subscription rate limit reached (${info.rateLimitType ?? "unknown"}) — requests are now billed to Extra Usage until ${resetsAt}`
-					: `Claude subscription rate limit reached (${info.rateLimitType ?? "unknown"}) — resets at ${resetsAt}`, "warning");
+					? `Claude subscription rate limit reached (${info.rateLimitType ?? "unknown"}) — requests are now billed to Extra Usage until ${formatResetsAt(info.resetsAt).replace(/^at /, "")}`
+					: `Claude subscription rate limit reached (${info.rateLimitType ?? "unknown"}) — resets ${formatResetsAt(info.resetsAt)}`, "warning");
 			} else if (info?.status === "allowed") {
 				// Back under the threshold (window reset) — re-arm the warning dedupe.
 				queryCtx.lastRateLimitWarnStep = null;
