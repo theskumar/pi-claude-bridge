@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased (fork)
+
+- **New: `provider.systemPromptMode`** — `"append"` (default) is the existing behavior: Claude Code's preset plus pi's projected context files, skills and `SYSTEM.md` instructions. `"replace"` sends pi's content as the whole system prompt, so the preset never reaches the server — smaller turns, and a lever against the content-dependent 400 "out of extra usage" rejections documented in `diag/EXTRA-USAGE-400.md`, at the cost of Claude Code's own output and tool conventions. `false` forwards no pi content. Ported from the `systemPromptMode` work in Saurabh's fork (originally by Jan Malte Töpperwien), rebuilt on the prompt-capture projection that landed since: pi's `SYSTEM.md` already arrives as `systemPromptOptions.customPrompt`, so replace mode reuses the same projected content append mode sends instead of rediscovering `SYSTEM.md`/`CLAUDE.md` from disk, and sub-agent prompt inheritance keeps working. On the AskClaude path `"replace"` behaves as `"append"`, since that path runs Claude Code's own tools and depends on its preset.
+
 ## UNRELEASED
 
 - **Breaking: Claude settings files in the repo and project-level `provider` config are ignored (#198)** — Claude Code's project and local settings (`.claude/settings.json`, `.claude/settings.local.json`) are no longer loaded, so a repo's hooks, `apiKeyHelper` and `env` don't run; `~/.claude/settings.json` still applies. A project `.pi/claude-bridge.json` can no longer set `provider` options, which include the Claude Code executable path; set them at user-level in `~/.pi/agent/claude-bridge.json`. Thanks @superninjv.

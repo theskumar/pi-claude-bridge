@@ -21,7 +21,8 @@ import { compareHistory, copyRecording, importHistory, LiveRecording, type Recor
 import { deleteSessionState, loadSessionState, saveSessionState } from "./session-store.js";
 import { QueryContext, type AssistantStep } from "./query-state.js";
 import { makePromptStream, userMessage, type PromptStream } from "./prompt-stream.js";
-import { claudeCodeSettings, loadConfig, markAskClaudeDeprecationNoticeShown, markStartupNoticeShown, type Config } from "./config.js";
+import { claudeCodeSettings, loadConfig, markAskClaudeDeprecationNoticeShown, markStartupNoticeShown, resolveSystemPromptMode, type Config } from "./config.js";
+import { buildSystemPrompt } from "./system-prompt.js";
 import {
 	collectPromptSkills,
 	projectPromptCapture,
@@ -2015,12 +2016,13 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 	// Derive the key from the transcript replay (toBridgeContext), NOT from the
 	// recorded keys: under a forced prompt the transcript head is projected via
 	// transformContext after turn_start, so ctx.getSystemPrompt() is not the head.
+	const systemPromptMode = resolveSystemPromptMode(providerSettings);
 	let promptCapture: PromptCapture | undefined;
-	let systemPromptAppend: string | undefined;
+	let projectedPrompt: string | undefined;
 	try {
 		traceAssertReady();
 		promptCapture = promptCaptures.resolveOrDerive(context.systemPrompt);
-		systemPromptAppend = promptCapture
+		projectedPrompt = promptCapture && systemPromptMode !== false
 			? projectPromptCapture(promptCapture, {
 				skillReadTool: mcpTools.some((tool) => tool.name === "read") ? "mcp" : "none",
 			})
@@ -2037,6 +2039,9 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 			error: errorMessage(err),
 		});
 		return failBeforeQuery(err);
+	}
+	if (systemPromptMode === "replace" && !projectedPrompt) {
+		debug("provider: replace mode with nothing projected, sending an empty system prompt");
 	}
 
 	queryCtx.piSessionId = options?.sessionId ?? null;
@@ -2146,7 +2151,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		const childEnv = traceQueryStart(traceQueryId, {
 			kind: "provider", callId: traceCallId, piSessionId, reentrant: isReentrant, resume: resumeSessionId ?? null,
 			model: cliModel, effort: effort ?? null, servedToolNames: Object.fromEntries(customToolNameToSdk), mcpTools: mcpTools.map((t) => t.name),
-			signal: traceSignalId(options?.signal), digests: { systemPromptAppend },
+			signal: traceSignalId(options?.signal), digests: { systemPromptAppend: projectedPrompt },
 		}, ccChildEnv(options?.env));
 		const cliDebug = makeCliDebugOptions("provider");
 		const childProcess = new QueryProcess(cliDebug.stderr);
@@ -2175,10 +2180,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 				claudeMdExcludes: CLAUDE_MD_EXCLUDES,
 				includeGitInstructions: false,
 			},
-			systemPrompt: {
-				type: "preset", preset: "claude_code",
-				append: systemPromptAppend ? systemPromptAppend : undefined,
-			},
+			systemPrompt: buildSystemPrompt(systemPromptMode, projectedPrompt),
 			extraArgs,
 			...(effort ? { effort } : {}),
 			...(mcpServers ? { mcpServers } : {}),
@@ -2196,6 +2198,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 			`model=${cliModel} msgs=${context.messages.length} tools=${mcpTools.length}`,
 			`resume=${resumeSessionId?.slice(0, 8) ?? "none"} effort=${effort ?? "default"}`,
 			`ctxFiles=${promptCapture?.contextFiles.length ?? 0} strictMcp=${strictMcpConfigEnabled}`,
+			`sysPromptMode=${systemPromptMode} sysPromptChars=${projectedPrompt?.length ?? 0}`,
 			`prompt=${promptText.slice(0, 60)}${promptBlocks ? " [+images]" : ""}`);
 
 		// 3. Start SDK query and claim it for this context
@@ -2420,8 +2423,15 @@ async function promptAndWait(
 	// Resolved only when the answer would be used. The throw is justified by what a
 	// miss would cost, so where it costs nothing — skills switched off, or no reader
 	// to open a skill file with — an unrelated miss must not fail the call.
+	//
+	// systemPromptMode: false suppresses Pi content here as it does on the provider
+	// path. "replace" deliberately does not strip Claude Code's preset on this path —
+	// AskClaude runs Claude Code's own tools, so the preset's tool and permission
+	// guidance is load-bearing here in a way it is not for the provider, where pi
+	// executes every tool and Claude Code starts with `tools: []`.
+	const askClaudeSystemPromptMode = resolveSystemPromptMode(providerSettings);
 	const skillReadTool = disallowedTools.includes("Read") ? "none" : "native";
-	const skillCapture = options?.appendSkills !== false && skillReadTool !== "none"
+	const skillCapture = askClaudeSystemPromptMode !== false && options?.appendSkills !== false && skillReadTool !== "none"
 		? promptCaptures.resolveOrDerive(options?.systemPrompt)
 		: undefined;
 	const skillsBlock = skillCapture
@@ -2443,7 +2453,7 @@ async function promptAndWait(
 	debug("askClaude:",
 		`mode=${mode} model=${modelId} cliModel=${cliModel} effort=${effort ?? "default"}`,
 		`isolated=${options?.isolated ?? false} resume=${resumeSessionId?.slice(0, 8) ?? "none"}`,
-		`skills=${Boolean(skillsBlock)} promptLen=${prompt.length}`);
+		`sysPromptMode=${askClaudeSystemPromptMode} skills=${Boolean(skillsBlock)} promptLen=${prompt.length}`);
 
 	// skills: [] suppresses Claude Code's own skill listing, a system-reminder naming every
 	// skill under the ~/.claude estate. The provider path gets this for free — `tools: []`
