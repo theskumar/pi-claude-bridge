@@ -65,12 +65,16 @@ const DEBUG = process.env.CLAUDE_BRIDGE_DEBUG === "1";
 //   as an interrupted turn, and behind a server flag CC inserts a "Continue from where
 //   you left off." user message ahead of pi's prompt. pi supplies every prompt, so
 //   every turn counts as too old to resume.
+// - CLAUDE_CODE_ENTRYPOINT=cli: identify Agent SDK queries as Claude Code CLI use,
+//   so Anthropic applies the user's Claude subscription rather than API credits.
+//   CC_CHILD_ENV is applied last, so this also overrides a parent session's value.
 const CC_CHILD_ENV = {
 	ENABLE_CLAUDEAI_MCP_SERVERS: "0",
 	DISABLE_AUTO_COMPACT: "1",
 	CLAUDE_CODE_ELEGANT_MEADOW: "0",
 	CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
 	CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS: "1",
+	CLAUDE_CODE_ENTRYPOINT: "cli",
 } as const;
 
 // Set by Claude Code on its own child processes (eXe(), its session-env list and

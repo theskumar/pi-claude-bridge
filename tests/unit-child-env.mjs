@@ -18,6 +18,7 @@ describe("Claude Code child environment", () => {
 			CLAUDE_CODE_ELEGANT_MEADOW: "0",
 			CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
 			CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS: "1",
+			CLAUDE_CODE_ENTRYPOINT: "cli",
 		});
 	});
 
