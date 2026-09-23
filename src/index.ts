@@ -21,6 +21,7 @@ import { compareHistory, copyRecording, importHistory, LiveRecording, type Recor
 import { deleteSessionState, loadSessionState, saveSessionState } from "./session-store.js";
 import { QueryContext, type AssistantStep } from "./query-state.js";
 import { makePromptStream, userMessage, type PromptStream } from "./prompt-stream.js";
+import { registerLimits } from "./limits.js";
 import { claudeCodeSettings, loadConfig, markAskClaudeDeprecationNoticeShown, markStartupNoticeShown, resolveSystemPromptMode, type Config } from "./config.js";
 import { buildSystemPrompt } from "./system-prompt.js";
 import {
@@ -2623,6 +2624,12 @@ export default function (pi: ExtensionAPI) {
 	debug(`bridge: version=${rev.version} commit=${rev.revision?.slice(0, 8)} dirty=${Boolean(rev.dirty)} sdk=${packageVersion("@anthropic-ai/claude-agent-sdk")} pi=${PI_VERSION}`);
 	debug("loadConfig:", JSON.stringify(config));
 	providerSettings = config.provider ?? {};
+	registerLimits(pi, () => ({
+		cwd: process.cwd(),
+		env: ccChildEnv(),
+		...(providerSettings.pathToClaudeCodeExecutable
+			? { pathToClaudeCodeExecutable: providerSettings.pathToClaudeCodeExecutable } : {}),
+	}), () => [...activeQueryContexts].map(c => c.activeQuery).find(Boolean));
 	// We need these settings to know if we're eligible for 1M context on certain models
 	// Validate at the boundary: a non-array here would throw inside every
 	// claudeCodeModelId call and brick the extension at activation.

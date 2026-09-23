@@ -2,6 +2,7 @@
 
 ## Unreleased (fork)
 
+- **Add: subscription quota controls** — serve sanitized usage snapshots over Pi events, reusing active SDK queries and using prompt-free idle reads with timeouts and cleanup.
 - **Fix: Claude subscription billing** — all Claude Code subprocesses now set `CLAUDE_CODE_ENTRYPOINT=cli`, identifying Agent SDK requests as CLI use rather than API-credit use.
 - **New: `provider.systemPromptMode`** — `"append"` (default) is the existing behavior: Claude Code's preset plus pi's projected context files, skills and `SYSTEM.md` instructions. `"replace"` sends pi's content as the whole system prompt, so the preset never reaches the server — smaller turns, and a lever against the content-dependent 400 "out of extra usage" rejections documented in `diag/EXTRA-USAGE-400.md`, at the cost of Claude Code's own output and tool conventions. `false` forwards no pi content. Ported from the `systemPromptMode` work in Saurabh's fork (originally by Jan Malte Töpperwien), rebuilt on the prompt-capture projection that landed since: pi's `SYSTEM.md` already arrives as `systemPromptOptions.customPrompt`, so replace mode reuses the same projected content append mode sends instead of rediscovering `SYSTEM.md`/`CLAUDE.md` from disk, and sub-agent prompt inheritance keeps working. On the AskClaude path `"replace"` behaves as `"append"`, since that path runs Claude Code's own tools and depends on its preset.
 
