@@ -29,7 +29,7 @@ import { createToolServer } from "./mcp-server.js";
 import { buildActionSummary, type ToolCallState } from "./askclaude-ui.js";
 import { askClaudeCallTags, askClaudeToolDescription, buildAskClaudeParams, resolveAskClaudeDefaults, resolveAskClaudeMode, type AskClaudeMode } from "./askclaude-schema.js";
 import { nonSystemMessages, toBridgeContext } from "./transcript.js";
-import { assertSessionCwd, forgetSessionCwd, rememberSessionCwd, rememberSummarySession, sessionCwdFor, sessionCwdProblem, summarySessionFor } from "./session-cwd.js";
+import { assertSessionCwd, forgetSessionCwd, rememberSessionCwd, rememberSummarySession, sessionCwdFor, sessionCwdProblem, sessionLoadedBridge, summarySessionFor } from "./session-cwd.js";
 import { updateUsage, type SdkUsage } from "./usage.js";
 import { rateLimitResponse } from "./rate-limit.js";
 
@@ -1919,7 +1919,9 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 	let promptCapture: PromptCapture | undefined;
 	let projectedPrompt: string | undefined;
 	try {
-		promptCapture = promptCaptures.resolveOrDerive(context.systemPrompt);
+		promptCapture = promptCaptures.resolveOrDerive(context.systemPrompt, {
+			sessionLoadedBridge: sessionLoadedBridge(options?.sessionId),
+		});
 		projectedPrompt = promptCapture && systemPromptMode !== false
 			? projectPromptCapture(promptCapture, {
 				skillReadTool: mcpTools.some((tool) => tool.name === "read") ? "mcp" : "none",
