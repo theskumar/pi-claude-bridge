@@ -24,7 +24,8 @@ Pi extension that integrates Claude Code via the [Agent SDK](https://github.com/
 2. Log in to Claude Code with your Claude subscription: run `claude` and type `/login`. The bridge uses Claude Code's login, not pi's `/login`.
 3. In pi, pick a `claude-bridge/...` model with `/model`. (Do not use the `anthropic/...` models)
 
-Requires pi 1.2.0 or newer to use all models (but should mostly work >=0.86.1).
+Requires pi 1.2.0 or newer to use all models (pi-ai 0.99.1 is the minimum). The CLI extension also needs pi-coding-agent, pi-tui, and TypeBox.
+For Pocket or another Durable host, use the separate [native provider](#pocket-and-durable-native-provider).
 
 ## Provider
 
@@ -35,6 +36,115 @@ Behind the scenes, pi's tools are bridged to Claude Code but everything works li
 The model list comes from pi-ai's Anthropic catalog automatically — when pi-ai adds a new Claude model, it appears in `/model` after updating the package, no bridge update needed. Dated snapshot ids (e.g. `claude-opus-4-5-20251101`) are not shown.
 
 **1M Context:** Fable 5/5.1, Opus 5.5/5/4.8/4.7, and Sonnet 5.5/5 get 1M context. Opus 4.6 gets 1M only on a Max plan or with Extra Usage, and Sonnet 4.6 only with Extra Usage — set `provider.plan` and/or `provider.longContextExtraUsage` as described in [Configuration](#configuration).
+
+## Pocket and Durable native provider
+
+Import `pi-claude-bridge/durable`, not the CLI extension entry. It exports:
+
+- `createDurableProvider(options)`: a native pi-ai `Provider`.
+- `registerDurableProvider(models, options)`: register through Pocket's `ModelRuntime.registerNativeProvider()` or pi-ai's `MutableModels.setProvider()`.
+- `DURABLE_PROVIDER_ID`: `"claude-bridge-durable"`.
+
+```ts
+import { createModels } from "@earendil-works/pi-ai";
+import { registerDurableProvider } from "pi-claude-bridge/durable";
+
+const models = createModels();
+registerDurableProvider(models, {
+  cwd: "/absolute/workspace",
+  longContext: { plan: "pro", longContextExtraUsage: false },
+});
+// Pass models to Harness.open(storage, { models, registry }, context).
+```
+
+`cwd` is required. It accepts an absolute directory or a resolver receiving `{ sessionId, context }`.
+The session ID is the host's provider identity, not necessarily its conversation ID.
+A resolver can return a promise. Each query gets its own cwd; the provider never calls `process.chdir()`.
+
+Other options: `claudeConfigDir`, `pathToClaudeCodeExecutable`, child-only `env`, `timeoutMs` (default 120000),
+`longContext` (same model-window policy as the CLI provider), and `models` (catalog restriction).
+Configuration is explicit; this entry does not load `claude-bridge.json` or activate CLI extensions.
+The coding-agent, TUI, and TypeBox peers are optional for this entry. pi-ai remains required.
+
+### Pocket installation
+
+Pocket's drop-in extensions cannot register model providers, and its launcher has no provider flag.
+Installing this package with `pi install`, or copying `src/index.ts` into `~/.pi-pocket/extensions`,
+does **not** register a Pocket provider.
+
+Load `src/pocket-preload.ts` with `NODE_OPTIONS` instead. It wraps `PocketApp.open` and passes Pocket's
+existing `configureModels` option. The stock launcher, its access modes, restarts, and file watching keep working.
+Pocket needs no edits.
+
+```sh
+cd /absolute/pi-pocket
+NODE_OPTIONS="--import /absolute/pi-claude-bridge/src/pocket-preload.ts" \
+  npm start -- --access tailscale --cwd ~/code
+```
+
+Select a `claude-bridge-durable` model in a session's model picker.
+
+The preload does nothing in any process whose entry is not Pocket's `src/server/main.ts`. In the server, it
+removes its own flag from `NODE_OPTIONS`, so Node processes started by Pocket's tools do not load it.
+Node loads the TypeScript source with built-in type stripping, which does not apply under `node_modules`.
+Use a git checkout of this package, not an npm install.
+
+Environment variables read by the preload:
+
+- `CLAUDE_BRIDGE_POCKET_CWD`: provider cwd. Default: Pocket's `--cwd`. Claude Code runs no tools there.
+  Pocket runs every tool in the session's own folder or worktree.
+- `CLAUDE_BRIDGE_POCKET_TIMEOUT_MS`: whole-generation deadline. Default: `1800000` (30 minutes).
+
+Claude Code must be signed in for the user and macOS security session that runs Pocket. On macOS, Claude Code
+keeps its OAuth token in the login Keychain. A process started over SSH, including a tmux server first started
+over SSH, cannot read that Keychain item, and `claude auth status` there reports `loggedIn: false` even when a
+desktop terminal reports `true`. Run `claude auth status` in the same tmux server as Pocket to check.
+To fix it, run `security unlock-keychain ~/Library/Keychains/login.keychain-db` in that tmux server,
+or start Pocket from a desktop session.
+
+To embed Pocket programmatically instead, call `registerDurableProvider(models, options)` inside
+`PocketApp.open({ configureModels })`.
+
+### Execution and limits
+
+Each generation rebuilds the **full current transcript** in a fresh, random Claude Code session.
+It resumes only that new import with `persistSession: false`, then deletes the import during cleanup.
+No query, transcript cursor, prompt capture, or tool waiter survives between generations.
+Durable remains responsible for persistence, recovery, tool validation, approvals, and tool replay policy.
+
+Claude Code receives `tools: []`. An in-process MCP endpoint advertises the current host tool schemas.
+The provider captures the complete response through the SDK's `message_stop` event, closes the SDK query,
+and returns native `toolCall` blocks. Only the host executes them. Parallel calls stay in one response.
+The next generation rebuilds from the host's committed `toolResult` messages, including error and image results.
+Unknown tool names and tool responses without a complete streaming barrier fail closed.
+
+Tradeoffs and unsupported behavior:
+
+- Full rebuilds add disk I/O and SDK startup on every tool round. Fresh session/message IDs can reduce prompt-cache reuse.
+- A transcript ending in tool results receives an extra user prompt: “Continue from the recorded conversation and tool results. Do not repeat completed tool calls.” It is not added to the host's stored transcript.
+- The current host system prompt is sent verbatim, without the CLI prompt-capture projection or Claude Code preset. Subscription eligibility and prompt acceptance still depend on Anthropic's policy.
+- User/project Claude settings, hooks, auto-memory, and ambient MCP servers are disabled. Claude authentication stays in Claude Code; configure credentials before starting the server. Settings-based `apiKeyHelper`/Bedrock/Vertex setup is not loaded; pass required child environment explicitly.
+- Availability means the provider is registered, not that Claude login or subscription access was verified. Pocket's API-key sign-in UI does not authenticate Claude Code.
+- `maxTokens` is accepted for Durable compaction, but the SDK exposes no matching output-limit option. The answer carries an `unsupported_option` diagnostic; the requested limit is **not enforced**.
+- Reasoning effort, cancellation, a finite positive deadline, and the provider-stream observer are supported. `transport: "auto"`/`"sse"` use SDK transport. WebSocket selection, deferred generation, sampling parameters, temperature, HTTP customization, and payload/response callbacks are unsupported.
+- Historical thinking is omitted during import. Unsupported content follows the existing transcript converter's omission rules. Missing tool results receive synthetic errors through `cc-session-io` pairing repair.
+- A hard process crash can leave a synthetic import file in Claude's projects directory. It is never reused. Claude Code can still perform its own local session bookkeeping and at-mention expansion; `tools: []` is not a filesystem sandbox.
+- AskClaude, CLI quota controls, and mid-query steering are not ported. Host compaction and forks need no CLI lifecycle events: the next generation simply rebuilds their current transcript.
+
+### Native provider tests
+
+```sh
+node --import tsx --test tests/unit-durable.mjs
+PI_POCKET_SOURCE=/absolute/pi-pocket node --test tests/unit-durable-pocket.mjs
+# Uses configured Claude credentials and consumes quota:
+CLAUDE_BRIDGE_DURABLE_LIVE=1 node --test tests/int-durable.mjs
+```
+
+The cross-version test uses Pocket's actual ModelRuntime, Durable Harness, host tools, and SQLite reopen,
+with recorded SDK events rather than live inference. The live tests cover text generation,
+`persistSession: false` with a freshly imported resume, and parallel calls followed by host results.
+Live inference through a stock Pocket server with the preload was verified with Haiku 4.5 and Sonnet 4.6:
+one parallel `read` and `bash` round executed by Pocket, followed by the final answer.
 
 ## AskClaude Tool
 

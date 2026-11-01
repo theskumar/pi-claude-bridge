@@ -1,0 +1,273 @@
+/** Native transcript provider for Durable hosts. No CLI extension or shared query state. */
+import {
+	createAssistantMessageEventStream, createProvider, getCurrentSystemMessage, getCurrentTools,
+	getSystemMessageText, type AssistantMessage, type Model, type Provider,
+	type SimpleStreamOptions, type TranscriptContext,
+} from "@earendil-works/pi-ai";
+import { getModels } from "@earendil-works/pi-ai/compat";
+import { query, type EffortLevel } from "@anthropic-ai/claude-agent-sdk";
+import { createSession, deleteSession, repairToolPairing } from "cc-session-io";
+import { realpathSync } from "node:fs";
+import { convertPiMessages } from "./convert.ts";
+import { createToolServer } from "./mcp-server.ts";
+import { applyLongContext, buildModels, claudeCodeModelId, type LongContextSettings } from "./models.ts";
+import { updateUsage } from "./usage.ts";
+
+function withAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+	return new Promise((resolve, reject) => {
+		const cancel = () => {
+			signal.removeEventListener("abort", cancel);
+			reject(signal.reason ?? new Error("Request aborted"));
+		};
+		if (signal.aborted) { cancel(); return; }
+		signal.addEventListener("abort", cancel, { once: true });
+		promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", cancel));
+	});
+}
+
+export const DURABLE_PROVIDER_ID = "claude-bridge-durable";
+const SERVER = "custom-tools";
+const PREFIX = `mcp__${SERVER}__`;
+
+export interface DurableProviderOptions {
+	/** Required, explicit working directory. A resolver can select by host sessionId. Never calls chdir. */
+	cwd: string | ((request: { sessionId?: string; context: TranscriptContext }) => string | Promise<string>);
+	/** Claude authentication/config directory. Defaults to the SDK's normal directory. */
+	claudeConfigDir?: string;
+	pathToClaudeCodeExecutable?: string;
+	/** Child-only environment. Security settings below cannot be overridden. */
+	env?: Record<string, string | undefined>;
+	longContext?: Partial<LongContextSettings>;
+	/** Catalog override, useful for hosts restricting model choices. */
+	models?: Model<string>[];
+	/** SDK injection for contract tests. Not a tool execution callback. */
+	query?: typeof query;
+	/** Whole-generation deadline, including SDK startup. Default 120 seconds. */
+	timeoutMs?: number;
+}
+
+/**
+ * Every call imports a fresh CC session, never resumes a previous generation, and never executes host tools.
+ * The host commits returned toolCall blocks and supplies toolResult messages on its next generation.
+ */
+export function createDurableProvider(config: DurableProviderOptions): Provider {
+	if (config.timeoutMs !== undefined && (!Number.isFinite(config.timeoutMs) || config.timeoutMs <= 0 || config.timeoutMs > 2_147_483_647))
+		throw new Error("timeoutMs must be a finite positive number");
+	const longContext: LongContextSettings = { plan: "pro", longContextExtraUsage: false, ...config.longContext };
+	const models = applyLongContext(buildModels(config.models ?? getModels("anthropic")), longContext)
+		.map((model) => ({ ...model, api: DURABLE_PROVIDER_ID, provider: DURABLE_PROVIDER_ID, baseUrl: DURABLE_PROVIDER_ID }));
+	const queryImpl = config.query ?? query;
+
+	const streamSimple = (model: Model<string>, context: TranscriptContext, options: SimpleStreamOptions = {}) => {
+		const stream = createAssistantMessageEventStream();
+		const output: AssistantMessage = {
+			role: "assistant", content: [], api: model.api, provider: model.provider, model: model.id,
+			stopReason: "pending", timestamp: Date.now(),
+			usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+		};
+		void (async () => {
+			const abort = new AbortController();
+			const cancel = () => abort.abort(options.signal?.reason);
+			options.signal?.addEventListener("abort", cancel, { once: true });
+			if (options.signal?.aborted) cancel();
+			const timeout = options.timeoutMs ?? config.timeoutMs ?? 120_000;
+			let timedOut = false;
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			let session: ReturnType<typeof createSession> | undefined;
+			let active: ReturnType<typeof query> | undefined;
+			let server: ReturnType<typeof createToolServer> | undefined;
+			let failure: unknown;
+			try {
+				abort.signal.throwIfAborted();
+				if (!Number.isFinite(timeout) || timeout <= 0 || timeout > 2_147_483_647) throw new Error("timeoutMs must be between 0 and 2147483647 milliseconds (exclusive of 0)");
+				timer = setTimeout(() => { timedOut = true; abort.abort(new Error("Generation timed out")); }, timeout);
+				if (options.transport && options.transport !== "auto" && options.transport !== "sse") throw new Error(`Unsupported transport: ${options.transport}`);
+				if (options.samplingParams) throw new Error("samplingParams are not supported by the Claude SDK provider");
+				if (options.deferred) throw new Error("Deferred generation is not supported by claude-bridge-durable");
+				if (options.fetch || options.onPayload || options.onResponse || options.headers || options.temperature !== undefined)
+					throw new Error("Custom HTTP transport, payload callbacks, headers and temperature are not supported by the Claude SDK provider");
+				if (options.maxTokens !== undefined) output.diagnostics = [{
+					type: "unsupported_option", timestamp: Date.now(),
+					details: { option: "maxTokens", requested: options.maxTokens, message: "Claude Agent SDK does not expose an output token limit; this limit is not enforced" },
+				}];
+				const cwd = realpathSync(typeof config.cwd === "function"
+					? await withAbort(Promise.resolve(config.cwd({ sessionId: options.sessionId, context })), abort.signal) : config.cwd);
+				abort.signal.throwIfAborted();
+				const tools = getCurrentTools(context.messages);
+				const bySdkName = new Map<string, string>();
+				const toSdk = new Map<string, string>();
+				for (const tool of tools) {
+					if (!/^[a-zA-Z0-9_-]+$/.test(tool.name)) throw new Error(`Unsupported MCP tool name: ${tool.name}`);
+					if (bySdkName.has(PREFIX + tool.name)) throw new Error(`Duplicate tool name: ${tool.name}`);
+					bySdkName.set(PREFIX + tool.name, tool.name);
+					toSdk.set(tool.name, PREFIX + tool.name);
+				}
+				// The MCP endpoint advertises schemas only. No handler returns a result or runs a tool.
+				// Abort releases outstanding calls after the response's message_stop barrier.
+				server = createToolServer(SERVER, tools.map((tool) => ({
+					name: tool.name, description: tool.description, inputSchema: tool.parameters,
+					handler: () => new Promise((resolve) => {
+						const release = () => resolve({ toolCallId: "", content: [{ type: "text", text: "Host owns tool execution" }], isError: true });
+						if (abort.signal.aborted) release();
+						else abort.signal.addEventListener("abort", release, { once: true });
+					}),
+				})));
+				const messages = context.messages.filter((message) => message.role !== "system");
+				// Keep the last user input out of the imported history so it is sent exactly once.
+				const last = messages.at(-1);
+				const history = last?.role === "user" ? messages.slice(0, -1) : messages;
+				const converted = convertPiMessages(history, toSdk).anthropicMessages;
+				const cliModel = claudeCodeModelId(model, longContext);
+				const childEnv = {
+					...process.env, ...config.env, ...options.env,
+					...(config.claudeConfigDir ? { CLAUDE_CONFIG_DIR: config.claudeConfigDir } : {}),
+					ENABLE_CLAUDEAI_MCP_SERVERS: "0", DISABLE_AUTO_COMPACT: "1",
+					CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", CLAUDE_CODE_ENTRYPOINT: "cli",
+				};
+				if (converted.length) {
+					session = createSession({ projectPath: cwd, claudeDir: childEnv.CLAUDE_CONFIG_DIR, model: cliModel });
+					session.importMessages(repairToolPairing(converted));
+					session.save();
+				}
+				const prompt = last?.role === "user"
+					? convertPiMessages([last], toSdk).anthropicMessages[0].content
+					: "Continue from the recorded conversation and tool results. Do not repeat completed tool calls.";
+				async function* input() {
+					yield { type: "user" as const, message: { role: "user" as const, content: prompt as any }, parent_tool_use_id: null, session_id: "" };
+				}
+				const levels: Record<string, EffortLevel> = { minimal: "low", low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max" };
+				const override = options.reasoning ? model.thinkingLevelMap?.[options.reasoning] : undefined;
+				const mapped = options.reasoning && (override === undefined ? levels[options.reasoning] : override);
+				const system = getCurrentSystemMessage(context.messages);
+				const effort = mapped && ["low", "medium", "high", "xhigh", "max"].includes(mapped) ? mapped as EffortLevel : undefined;
+				active = queryImpl({ prompt: input(), options: {
+					cwd, env: childEnv, model: cliModel, tools: [], mcpServers: { [SERVER]: server },
+					permissionMode: "bypassPermissions", allowDangerouslySkipPermissions: true,
+					abortController: abort, includePartialMessages: true, persistSession: false, maxTurns: 1,
+					settingSources: [], settings: { disableAllHooks: true, autoMemoryEnabled: false, claudeMdExcludes: ["**/CLAUDE.md", "**/AGENTS.md", "**/.claude/rules/**"], includeGitInstructions: false },
+					systemPrompt: (system && getSystemMessageText(system)) || "You are a helpful assistant. Use only the supplied tools.",
+					extraArgs: { "strict-mcp-config": null },
+					...(effort ? { effort } : {}),
+					...(session ? { resume: session.sessionId } : {}),
+					...(config.pathToClaudeCodeExecutable ? { pathToClaudeCodeExecutable: config.pathToClaudeCodeExecutable } : {}),
+				} });
+				stream.push({ type: "start", partial: output });
+				let sawStreaming = false;
+				let completed = false;
+				const json = new Map<number, string>();
+				const iterator = active[Symbol.asyncIterator]();
+				while (true) {
+					const next = await withAbort(iterator.next(), abort.signal);
+					if (next.done || !next.value) break;
+					const frame = next.value;
+					abort.signal.throwIfAborted();
+					if (options.onProviderStreamEvent) await withAbort(Promise.resolve(options.onProviderStreamEvent(frame, model)), abort.signal);
+					if (frame.type === "stream_event") {
+						sawStreaming = true;
+						const event = frame.event;
+						if (event.type === "message_start") {
+							output.responseId = event.message.id;
+							output.responseModel = event.message.model;
+							updateUsage(output, event.message.usage, model);
+						} else if (event.type === "content_block_start") {
+							const block = event.content_block;
+							if (block.type === "text") {
+								output.content[event.index] = { type: "text", text: block.text };
+								stream.push({ type: "text_start", contentIndex: event.index, partial: output });
+							} else if (block.type === "thinking") {
+								output.content[event.index] = { type: "thinking", thinking: block.thinking, thinkingSignature: block.signature };
+								stream.push({ type: "thinking_start", contentIndex: event.index, partial: output });
+							} else if (block.type === "tool_use") {
+								const name = bySdkName.get(block.name);
+								if (!name) throw new Error(`Claude requested an unserved tool: ${block.name}`);
+								output.content[event.index] = { type: "toolCall", id: block.id, name, arguments: block.input as any };
+								json.set(event.index, "");
+								stream.push({ type: "toolcall_start", contentIndex: event.index, partial: output });
+							} else throw new Error(`Unsupported Claude response block: ${block.type}`);
+						} else if (event.type === "content_block_delta") {
+							const block = output.content[event.index];
+							const delta = event.delta;
+							if (delta.type === "text_delta" && block?.type === "text") {
+								block.text += delta.text;
+								stream.push({ type: "text_delta", contentIndex: event.index, delta: delta.text, partial: output });
+							} else if (delta.type === "thinking_delta" && block?.type === "thinking") {
+								block.thinking += delta.thinking;
+								stream.push({ type: "thinking_delta", contentIndex: event.index, delta: delta.thinking, partial: output });
+							} else if (delta.type === "signature_delta" && block?.type === "thinking") block.thinkingSignature = (block.thinkingSignature ?? "") + delta.signature;
+							else if (delta.type === "input_json_delta" && block?.type === "toolCall") {
+								json.set(event.index, (json.get(event.index) ?? "") + delta.partial_json);
+								stream.push({ type: "toolcall_delta", contentIndex: event.index, delta: delta.partial_json, partial: output });
+							}
+						} else if (event.type === "content_block_stop") {
+							const block = output.content[event.index];
+							if (block?.type === "toolCall") {
+								if (json.get(event.index)) block.arguments = JSON.parse(json.get(event.index)!);
+								stream.push({ type: "toolcall_end", contentIndex: event.index, toolCall: block, partial: output });
+							} else if (block?.type === "text") stream.push({ type: "text_end", contentIndex: event.index, content: block.text, partial: output });
+							else if (block?.type === "thinking") stream.push({ type: "thinking_end", contentIndex: event.index, content: block.thinking, partial: output });
+						} else if (event.type === "message_delta") {
+							updateUsage(output, event.usage, model);
+							output.rawStopReason = event.delta.stop_reason ?? undefined;
+						} else if (event.type === "message_stop") {
+							completed = true;
+							if (output.content.some((block) => block.type === "toolCall")) {
+								output.stopReason = "toolUse";
+								break; // full parallel-call response captured; never let CC execute the round
+							}
+						}
+					} else if (frame.type === "assistant" && !sawStreaming) {
+						// Fail closed on tool calls if the SDK stops providing a complete-response barrier.
+						if (frame.message.content.some((block) => block.type === "tool_use")) throw new Error("SDK omitted partial events for a tool response; cannot safely capture the complete round");
+						for (const block of frame.message.content) {
+							if (block.type === "text") output.content.push({ type: "text", text: block.text });
+							else if (block.type === "thinking") output.content.push({ type: "thinking", thinking: block.thinking, thinkingSignature: block.signature });
+						}
+						updateUsage(output, frame.message.usage, model);
+						completed = true;
+					} else if (frame.type === "result") {
+						if (frame.subtype !== "success" || frame.is_error) throw new Error(frame.subtype === "success" ? frame.result : frame.errors.join("; "));
+						updateUsage(output, frame.usage, model);
+						output.stopReason = output.rawStopReason === "max_tokens" ? "length" : "stop";
+						break;
+					}
+				}
+				if (!completed || output.stopReason === "pending") throw new Error("Claude SDK ended without a complete response");
+			} catch (error) { failure = error; }
+			finally {
+				// Kill the SDK before releasing blocked handlers, then delete only this generation's import.
+				try { active?.close(); } catch (error) { failure ??= error; }
+				abort.abort();
+				try { if (active?.[Symbol.asyncDispose]) await active[Symbol.asyncDispose](); } catch (error) { failure ??= error; }
+				try { await server?.instance.close(); } catch (error) { failure ??= error; }
+				try { if (session) deleteSession(session.sessionId, session.projectPath, config.claudeConfigDir ?? options.env?.CLAUDE_CONFIG_DIR ?? config.env?.CLAUDE_CONFIG_DIR ?? process.env.CLAUDE_CONFIG_DIR); } catch (error) { failure ??= error; }
+				clearTimeout(timer);
+				options.signal?.removeEventListener("abort", cancel);
+			}
+			if (failure || options.signal?.aborted || timedOut) {
+				output.stopReason = options.signal?.aborted ? "aborted" : "error";
+				output.errorMessage = timedOut ? `Generation timed out after ${timeout}ms` : failure instanceof Error ? failure.message : String(failure ?? "Request aborted");
+				stream.push({ type: "error", reason: output.stopReason, error: output });
+			} else stream.push({ type: "done", reason: output.stopReason as "stop" | "length" | "toolUse", message: output });
+			stream.end(output);
+		})();
+		return stream;
+	};
+	return createProvider({
+		id: DURABLE_PROVIDER_ID, name: "Claude Code (Durable)", models,
+		// Auth remains owned by Claude Code. Availability is not proof of a working subscription.
+		auth: { apiKey: { name: "Claude Code local credentials", resolve: async () => ({ auth: {} }) } },
+		api: { stream: streamSimple, streamSimple },
+	});
+}
+
+/** Register with Pocket's ModelRuntime or a generic pi-ai MutableModels collection. */
+export function registerDurableProvider(
+	models: { registerNativeProvider(provider: Provider): void } | { setProvider(provider: Provider): void },
+	options: DurableProviderOptions,
+): Provider {
+	const provider = createDurableProvider(options);
+	if ("registerNativeProvider" in models) models.registerNativeProvider(provider);
+	else models.setProvider(provider);
+	return provider;
+}

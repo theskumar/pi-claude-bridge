@@ -32,6 +32,11 @@
     "typecheck": "tsc --noEmit"
   },
   "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./durable": "./src/durable.ts",
+    "./src/*": "./src/*"
+  },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "0.3.308",
     "@modelcontextprotocol/sdk": "^1.29.0",
@@ -39,10 +44,15 @@
     "change-case": "^5.4.4"
   },
   "peerDependencies": {
-    "@earendil-works/pi-ai": ">=0.86.1",
+    "@earendil-works/pi-ai": ">=0.99.1",
     "@earendil-works/pi-coding-agent": ">=0.86.1",
     "@earendil-works/pi-tui": ">=0.86.1",
     "typebox": "*"
+  },
+  "peerDependenciesMeta": {
+    "@earendil-works/pi-coding-agent": { "optional": true },
+    "@earendil-works/pi-tui": { "optional": true },
+    "typebox": { "optional": true }
   },
   "devDependencies": {
     "@anthropic-ai/sdk": "^0.124.0",

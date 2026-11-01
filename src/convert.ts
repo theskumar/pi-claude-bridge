@@ -4,7 +4,7 @@
 import type { Message as PiMessage } from "@earendil-works/pi-ai";
 import type { Message as SessionMessage } from "cc-session-io";
 import { pascalCase } from "change-case";
-import { MCP_TOOL_PREFIX } from "./skills.js";
+import { MCP_TOOL_PREFIX } from "./tool-names.ts";
 
 export const PROVIDER_ID = "claude-bridge";
 
