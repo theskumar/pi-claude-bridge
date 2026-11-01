@@ -118,6 +118,32 @@ describe("PromptCaptures", () => {
 		assert.equal(captures.resolveOrDerive(undefined), undefined);
 	});
 
+	it("names the missing extension when the session never loaded the bridge", () => {
+		const captures = new PromptCaptures();
+		captures.record(PARENT_KEY, capture());
+		const prompt = "a subagent prompt rendered by a session without claude-bridge";
+
+		assert.throws(
+			() => captures.resolveOrDerive(prompt, { sessionLoadedBridge: false }),
+			(err) => {
+				assert.match(err.message, new RegExp(`no capture for this ${prompt.length}-char system prompt`));
+				assert.match(err.message, /did not load claude-bridge/);
+				assert.match(err.message, /`extensions: src`/);
+				assert.match(err.message, /~\/\.pi\/agent\/agents\/<type>\.md/);
+				return true;
+			},
+		);
+		// A session that did load the bridge gets the generic diagnosis, not the subagent hint.
+		for (const sessionLoadedBridge of [true, undefined]) {
+			assert.throws(
+				() => captures.resolveOrDerive(prompt, { sessionLoadedBridge }),
+				(err) => !/extensions: src/.test(err.message) && /make sure claude-bridge is loaded/.test(err.message),
+			);
+		}
+		// A child that embeds a known prompt still derives, whichever session asks.
+		assert.ok(captures.resolveOrDerive(`wrapper\n${PARENT_KEY}`, { sessionLoadedBridge: false }));
+	});
+
 	it("reports the closest known capture when a prompt matches nothing", () => {
 		const diagnostics = [];
 		const captures = new PromptCaptures(64, (d) => diagnostics.push(d));

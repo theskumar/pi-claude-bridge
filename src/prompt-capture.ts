@@ -145,7 +145,7 @@ export class PromptCaptures {
 	 * silently discarding policy the user wrote down. A failed turn is recoverable;
 	 * a turn that quietly ignored its instructions is not.
 	 */
-	resolveOrDerive(systemPrompt?: string): PromptCapture | undefined {
+	resolveOrDerive(systemPrompt?: string, context: { sessionLoadedBridge?: boolean } = {}): PromptCapture | undefined {
 		if (!systemPrompt) return undefined;
 		const exact = this.captures.get(systemPrompt);
 		if (exact) {
@@ -175,6 +175,18 @@ export class PromptCaptures {
 		if (embedded.length === 0) {
 			const matches = this.closestKnown(systemPrompt);
 			this.onDiagnose({ systemPrompt, matches });
+			// The session asking never loaded the bridge, so none of its boundaries ran and
+			// no capture could exist for it. Checked first: every diagnosis below assumes a
+			// session whose own hooks recorded something.
+			if (context.sessionLoadedBridge === false) {
+				throw new Error(
+					`prompt-capture: no capture for this ${systemPrompt.length}-char system prompt. `
+					+ `This session did not load claude-bridge — typically a subagent started by a host such as pi-web with no extensions — `
+					+ `so its system prompt was never captured, and Claude Code would receive none of its context files, skills or custom instructions. `
+					+ `Fix: add \`extensions: src\` (the folder holding the bridge's entry file, or its npm package name) `
+					+ `to the frontmatter of the subagent profile in ~/.pi/agent/agents/<type>.md.`,
+				);
+			}
 			// The query is a recorded key minus its tail. That shape is the signature of
 			// pi#5581: an extension-triggered idle turn (sendMessage with triggerTurn) skips
 			// before_agent_start, so the prompt renders without that turn's extension
@@ -200,7 +212,9 @@ export class PromptCaptures {
 				+ `pi's mcp_servers since pi 0.99.2, or one an extension added. `
 				+ `Otherwise an extension loaded after claude-bridge rewrote the system prompt from before_agent_start — `
 				+ `one that wraps it is fine, one that rebuilds or strips it leaves nothing to match — `
-				+ `or pi rebuilt the prompt outside before_agent_start (a late-registered tool or fresh resource discovery).`,
+				+ `or pi rebuilt the prompt outside before_agent_start (a late-registered tool or fresh resource discovery). `
+				+ `Fix: make sure claude-bridge is loaded in this session and loads before extensions that rewrite the system prompt; `
+				+ `CLAUDE_BRIDGE_DEBUG=1 logs the closest match to ${debugLogPath()}.`,
 			);
 		}
 

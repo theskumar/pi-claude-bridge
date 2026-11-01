@@ -35,6 +35,15 @@ export function forgetSessionCwd(sessionId: string): void {
 	store().delete(sessionId);
 }
 
+/** Whether the pi session loaded this extension: every instance records its session at
+ *  session_start. A host-wide provider registration can still serve a session that never
+ *  loaded the bridge — pi-web starts sub-agent sessions with no extensions unless the
+ *  profile lists one — so `false` names that case. Undefined when there is no session id
+ *  to judge by. */
+export function sessionLoadedBridge(sessionId: string | null | undefined): boolean | undefined {
+	return sessionId ? store().has(sessionId) : undefined;
+}
+
 export function sessionCwdFor(sessionId: string | null | undefined): string {
 	return (sessionId ? store().get(sessionId) : undefined) ?? process.cwd();
 }

@@ -23,6 +23,7 @@ process.on("exit", () => rmSync(tmpRoot, { recursive: true, force: true }));
 
 const { default: activate, __test } = await import("../src/index.js");
 const { PI_PREAMBLE } = await import("../src/prompt-capture.js");
+const { forgetSessionCwd, rememberSessionCwd } = await import("../src/session-cwd.js");
 
 let providerConfig;
 activate({
@@ -31,10 +32,10 @@ activate({
 	registerTool: () => {},
 });
 const model = providerConfig.models[0];
-const turn = (systemPrompt) => providerConfig.streamSimple(
+const turn = (systemPrompt, sessionId = "pi-session") => providerConfig.streamSimple(
 	model,
 	{ systemPrompt, messages: [{ role: "user", content: "hi", timestamp: 0 }], tools: [] },
-	{ sessionId: "pi-session" },
+	{ sessionId },
 );
 
 let queries;
@@ -52,6 +53,29 @@ describe("a prompt the bridge refuses", () => {
 		assert.equal(queries, 0);
 		assert.equal(__test.activeQueryContexts.size, 0);
 		assert.ok(existsSync(join(agentDir, "claude-bridge-diag.log")));
+	});
+
+	it("tells a session that never loaded the bridge how to load it", async () => {
+		// No session_start ran for this id: a host-spawned subagent borrowing the provider.
+		const result = await turn("a subagent prompt", "subagent-session").result();
+		assert.equal(result.stopReason, "error");
+		assert.match(result.errorMessage, /no capture for this 17-char system prompt/);
+		assert.match(result.errorMessage, /did not load claude-bridge/);
+		assert.match(result.errorMessage, /extensions: src/);
+		assert.equal(queries, 0);
+	});
+
+	it("gives a session that loaded the bridge the generic hint", async () => {
+		rememberSessionCwd("loaded-session", process.cwd());
+		try {
+			const result = await turn("a prompt no boundary recorded", "loaded-session").result();
+			assert.equal(result.stopReason, "error");
+			assert.match(result.errorMessage, /prompt-capture: no capture/);
+			assert.doesNotMatch(result.errorMessage, /extensions: src/);
+			assert.match(result.errorMessage, /make sure claude-bridge is loaded/);
+		} finally {
+			forgetSessionCwd("loaded-session");
+		}
 	});
 
 	it("fails the turn on the stream when the sendability guard refuses the capture", async () => {
