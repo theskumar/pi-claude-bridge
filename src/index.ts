@@ -13,7 +13,7 @@ import { QueryProcess } from "./query-process.js";
 import { readTranscript, resolveRecordingCut, savePrefixSession } from "./session-transcript.js";
 import { debugLogPath, diagLogPath } from "./log-paths.js";
 import { applyLongContext, buildModels, claudeCodeModelId, type LongContextSettings, resolveModel as _resolveModel } from "./models.js";
-import { MCP_SERVER_NAME, MCP_TOOL_PREFIX, renderSkillsBlock } from "./skills.js";
+import { MCP_SERVER_NAME, MCP_TOOL_PREFIX, providerSkillReadTool, renderSkillsBlock } from "./skills.js";
 import { verifyWrittenSession as _verifyWrittenSession } from "./session-verify.js";
 import { extractAllToolResults as _extractAllToolResults, type McpResult } from "./extract-tool-results.js";
 import { digestMessage, digestMessages } from "./message-digests.js";
@@ -2050,7 +2050,8 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		});
 		projectedPrompt = promptCapture && systemPromptMode !== false
 			? projectPromptCapture(promptCapture, {
-				skillReadTool: mcpTools.some((tool) => tool.name === "read") ? "mcp" : "none",
+				// codemode "only" leaves `read` callable solely from codemode scripts.
+				skillReadTool: providerSkillReadTool(mcpTools.map((tool) => tool.name)),
 			})
 			: undefined;
 	} catch (err) {
@@ -2450,7 +2451,8 @@ async function promptAndWait(
 	// Mode → disallowed tools
 	const disallowedTools = MODE_DISALLOWED_TOOLS[mode];
 
-	// AskClaude uses Claude Code's native Read tool rather than Pi's MCP bridge.
+	// AskClaude uses Claude Code's native Read tool rather than Pi's MCP bridge, so
+	// pi's tool layout (codemode included) has no bearing on whether skills are readable.
 	// Same resolver as the provider path: a prompt neither recorded nor derivable
 	// throws here too, rather than silently sending Claude Code no skills.
 	//

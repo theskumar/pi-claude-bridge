@@ -74,6 +74,18 @@ describe("PromptCaptures", () => {
 		assert.equal(captures.resolve(wrapped), undefined, "a derived capture is not retained");
 	});
 
+	it("keeps skills when read is reachable only through codemode", () => {
+		const captures = new PromptCaptures();
+		captures.record(PARENT_KEY, capture({ skills: [skill("browser")] }));
+
+		const indirect = project(captures, PARENT_KEY, "indirect");
+		assert.match(indirect, /<available_skills>/);
+		assert.match(indirect, /<name>browser<\/name>/);
+		assert.match(indirect, /Load a skill's file/);
+		assert.doesNotMatch(indirect, /read tool/);
+		assert.equal(project(captures, PARENT_KEY, "none"), undefined);
+	});
+
 	it("revives an exact capture whose lookup key was evicted", () => {
 		const captures = new PromptCaptures(2);
 		captures.record(PARENT_KEY, capture({ contextFiles: [{ path: "/AGENTS.md", content: "parent rules" }] }));
