@@ -47,6 +47,40 @@ describe("rateLimitResponse", () => {
 		});
 	});
 
+	it("reports the event's own window when there are no unifiedWindows", () => {
+		const { headers } = rateLimitResponse({
+			status: "allowed_warning", resetsAt: 1789770600, rateLimitType: "five_hour", utilization: 0.92,
+		});
+
+		assert.equal(headers["anthropic-ratelimit-unified-5h-utilization"], "0.92");
+		assert.equal(headers["anthropic-ratelimit-unified-5h-reset"], "1789770600");
+	});
+
+	it("prefers unifiedWindows over the event's own window", () => {
+		const { headers } = rateLimitResponse({
+			status: "allowed", resetsAt: 1789000000, rateLimitType: "five_hour", utilization: 0.9,
+			unifiedWindows: { five_hour: { utilization: 0.14, resetsAt: 1789770600 } },
+		});
+
+		assert.equal(headers["anthropic-ratelimit-unified-5h-utilization"], "0.14");
+		assert.equal(headers["anthropic-ratelimit-unified-5h-reset"], "1789770600");
+	});
+
+	it("reports an overage window, keeping the explicit overage reset", () => {
+		const { headers } = rateLimitResponse({
+			status: "allowed_warning", resetsAt: 1789000000, rateLimitType: "overage", utilization: 0.8, overageResetsAt: 1790812800,
+		});
+
+		assert.equal(headers["anthropic-ratelimit-unified-overage-utilization"], "0.8");
+		assert.equal(headers["anthropic-ratelimit-unified-overage-reset"], "1790812800");
+	});
+
+	it("does not invent a window header for a claim the API has no window for", () => {
+		const { headers } = rateLimitResponse({ status: "allowed_warning", rateLimitType: "seven_day_opus", utilization: 0.5 });
+
+		assert.ok(!Object.keys(headers).some((h) => h.endsWith("-utilization")), JSON.stringify(headers));
+	});
+
 	it("keeps a window name Claude Code has no abbreviation for", () => {
 		const { headers } = rateLimitResponse({ status: "allowed", unifiedWindows: { seven_day_opus: { utilization: 0.3 } } });
 
@@ -66,6 +100,8 @@ describe("rateLimitResponse", () => {
 });
 
 describe("consumeQuery forwarding rate_limit_event", () => {
+	afterEach(() => __test.resetRateLimitWarn());
+
 	async function replay(messages, onResponse) {
 		const c = new QueryContext();
 		c.currentPiStream = { push: () => {}, end: () => {} };
@@ -88,6 +124,91 @@ describe("consumeQuery forwarding rate_limit_event", () => {
 		assert.ok(responses.every((r) => r.served === fixtureModel));
 	});
 
+	// Recorded 2026-11-10 (diag/EXTRA-USAGE-400.md), Extra Usage on, plan at 15%:
+	// pi 1.4.0's prompt appended, then CC's prompt alone.
+	it("warns once when a request is billed to Extra Usage with the plan limit not reached", async () => {
+		const event = (rate_limit_info) => ({ type: "rate_limit_event", rate_limit_info });
+		const billed = event({ status: "allowed", resetsAt: 1796083200, rateLimitType: "overage", overageStatus: "allowed", overageResetsAt: 1796083200, isUsingOverage: false, overageInUse: true });
+		const plan = event({ status: "allowed", resetsAt: 1794298800, rateLimitType: "five_hour", overageStatus: "allowed", overageResetsAt: 1796083200, isUsingOverage: false });
+		// Plan window exhausted and served from Extra Usage: the existing rejection notice covers it.
+		const exhausted = event({ status: "rejected", resetsAt: 1791580200, rateLimitType: "five_hour", overageStatus: "allowed", isUsingOverage: true, overageInUse: true });
+		const notices = [];
+		__test.setPiUI({ notify: (message) => notices.push(message) });
+		try {
+			// Two queries: the warning is once per process, not per query (#315).
+			await replay([plan, billed], () => {});
+			await replay([billed, exhausted], () => {});
+		} finally {
+			__test.setPiUI(null);
+		}
+
+		const warnings = notices.filter((n) => n.includes("third-party app"));
+		assert.equal(warnings.length, 1, notices.join("\n"));
+		assert.match(warnings[0], /billed to Extra Usage/);
+	});
+
+	it("warns about plan usage again only past a new 5% step, across queries (#315)", async () => {
+		const warning = (utilization) => ({ type: "rate_limit_event", rate_limit_info: { status: "allowed_warning", rateLimitType: "five_hour", surpassedThreshold: 0.75, utilization } });
+		const notices = [];
+		__test.setPiUI({ notify: (message) => notices.push(message) });
+		try {
+			for (const utilization of [0.8, 0.81, 0.86]) await replay([warning(utilization)], () => {});
+		} finally {
+			__test.setPiUI(null);
+		}
+
+		assert.deepEqual(notices, ["Claude rate limit warning: 80% used (five_hour)", "Claude rate limit warning: 86% used (five_hour)"]);
+	});
+
+	it("dedupes each limit independently and warns again after its reset", async () => {
+		const event = (rate_limit_info) => ({ type: "rate_limit_event", rate_limit_info });
+		const warning = (rateLimitType, utilization, resetsAt) => event({ status: "allowed_warning", rateLimitType, utilization, resetsAt, surpassedThreshold: 0.75 });
+		const weeklyReset = 1791925800;
+		const fiveHour = warning("five_hour", 0.88, 1791580200);
+		const notices = [];
+		__test.setPiUI({ notify: (message) => notices.push(message) });
+		try {
+			await replay([fiveHour, warning("seven_day", 0.85, weeklyReset), fiveHour], () => {});
+			await replay([
+				event({ status: "allowed", rateLimitType: "five_hour" }),
+				warning("seven_day", 0.86),
+				warning("seven_day", 0.86, weeklyReset),
+				warning("seven_day", 0.80, weeklyReset + 7 * 86400),
+			], () => {});
+		} finally {
+			__test.setPiUI(null);
+		}
+
+		assert.deepEqual(notices, [
+			"Claude rate limit warning: 88% used (five_hour)",
+			"Claude rate limit warning: 85% used (seven_day)",
+			"Claude rate limit warning: 80% used (seven_day)",
+		]);
+	});
+
+	it("keeps the parent session's UI across a headless subagent session_start", async () => {
+		const starts = [];
+		mod.default({
+			on: (event, fn) => { if (event === "session_start") starts.push(fn); },
+			registerProvider: () => {},
+		});
+		const notices = [];
+		const modelRegistry = { getProvider: () => ({}) };
+		const emitStart = (sid, hasUI, notify) => {
+			for (const fn of starts) fn({}, { cwd: "/tmp", hasUI, ui: { notify }, modelRegistry, sessionManager: { getSessionId: () => sid } });
+		};
+		try {
+			emitStart("parent", true, (message) => notices.push(message));
+			emitStart("subagent", false, () => { throw new Error("no-op UI should not be called"); });
+			await replay([{ type: "rate_limit_event", rate_limit_info: { status: "rejected", resetsAt: 1791580200, rateLimitType: "five_hour" } }], () => {});
+		} finally {
+			__test.setPiUI(null);
+		}
+
+		assert.equal(notices.length, 1);
+		assert.match(notices[0], /rate limit reached/);
+	});
+
 	it("finishes the turn when onResponse throws", async () => {
 		const c = await replay(fixture("text"), () => { throw new Error("consumer bug"); });
 
@@ -101,7 +222,6 @@ describe("delivery to the provider call that owns the stream", () => {
 	mod.default({
 		on: () => {},
 		registerProvider: (_name, config) => { providerConfig = config; },
-		registerTool: () => {},
 	});
 	const model = providerConfig.models[0];
 

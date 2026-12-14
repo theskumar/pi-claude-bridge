@@ -1,172 +1,36 @@
-import { createAssistantMessageEventStream, type AssistantMessage, type AssistantMessageEventStream, type Context, type ImageContent, type Model, type SimpleStreamOptions, type TextContent, type Tool, type UserMessage } from "@earendil-works/pi-ai";
-import { getModels } from "@earendil-works/pi-ai/compat";
-import { buildSessionContext, isToolCallEventType, keyHint, VERSION as PI_VERSION, type ExtensionAPI, type ExtensionContext, type ExtensionUIContext } from "@earendil-works/pi-coding-agent";
-import { query, type EffortLevel, type SDKMessage, type SettingSource } from "@anthropic-ai/claude-agent-sdk";
+import { createAssistantMessageEventStream, ToolCallArgumentsStream, type AssistantMessage, type AssistantMessageEvent, type AssistantMessageEventStream, type Context, type ImageContent, type Model, type SimpleStreamOptions, type TextContent, type Tool, type UserMessage } from "@earendil-works/pi-ai";
+import { getModels, registerApiProvider } from "@earendil-works/pi-ai/compat";
+import { isToolCallEventType, VERSION as PI_VERSION, type ExtensionAPI, type ExtensionUIContext } from "@earendil-works/pi-coding-agent";
+import { query, type EffortLevel, type SDKMessage, type SettingSource, type ThinkingConfig } from "@anthropic-ai/claude-agent-sdk";
 import type { Base64ImageSource, ContentBlockParam } from "@anthropic-ai/sdk/resources";
-import { Text } from "@earendil-works/pi-tui";
-import { createSession, deleteSession, getSessionPath } from "cc-session-io";
-import { randomUUID } from "node:crypto";
-import { appendFileSync, mkdirSync, realpathSync, statSync } from "fs";
-import { dirname, join } from "path";
+import { createSession, deleteSession, getSessionPath, type AssistantRecord } from "cc-session-io";
+import { createHash, randomUUID } from "node:crypto";
+import { appendFileSync, mkdirSync, readFileSync, realpathSync, statSync } from "fs";
+import { dirname } from "path";
 import { PROVIDER_ID, messageContentToText } from "./convert.js";
 import { QueryProcess } from "./query-process.js";
-import { readTranscript, resolveRecordingCut, savePrefixSession } from "./session-transcript.js";
+import { readTranscript, recordedToolResults, resolveRecordingCut, savePrefixSession } from "./session-transcript.js";
 import { debugLogPath, diagLogPath } from "./log-paths.js";
-import { applyLongContext, buildModels, claudeCodeModelId, type LongContextSettings, resolveModel as _resolveModel } from "./models.js";
-import { MCP_SERVER_NAME, MCP_TOOL_PREFIX, providerSkillReadTool, renderSkillsBlock } from "./skills.js";
+import { applyLongContext, buildModels, claudeCodeModelId, extraUsageByChoice, type LongContextSettings } from "./models.js";
+import { MCP_SERVER_NAME, MCP_TOOL_PREFIX } from "./skills.js";
 import { verifyWrittenSession as _verifyWrittenSession } from "./session-verify.js";
 import { extractAllToolResults as _extractAllToolResults, type McpResult } from "./extract-tool-results.js";
-import { digestMessage, digestMessages } from "./message-digests.js";
-import { compareHistory, copyRecording, importHistory, LiveRecording, type Recording, type SessionState } from "./session-sync.js";
+import { digestMessage } from "./message-digests.js";
+import { compareHistory, copyRecording, importHistory, LiveRecording, visibleReply, type Recording, type SessionState } from "./session-sync.js";
 import { deleteSessionState, loadSessionState, saveSessionState } from "./session-store.js";
-import { QueryContext, type AssistantStep } from "./query-state.js";
+import { newAssistantOutput, QueryContext, type AssistantStep } from "./query-state.js";
 import { makePromptStream, userMessage, type PromptStream } from "./prompt-stream.js";
 import { registerLimits } from "./limits.js";
-import { claudeCodeSettings, loadConfig, markAskClaudeDeprecationNoticeShown, markStartupNoticeShown, resolveSystemPromptMode, type Config } from "./config.js";
-import { buildSystemPrompt } from "./system-prompt.js";
-import {
-	collectPromptSkills,
-	projectPromptCapture,
-	sharedPromptCaptures,
-	type PromptCapture,
-} from "./prompt-capture.js";
+import { claudeCodeSettings, globalConfigPath, loadConfig, type Config } from "./config.js";
 import { collectCarriedAttachments } from "./attachments.js";
 import { createToolServer } from "./mcp-server.js";
-import { buildActionSummary, type ToolCallState } from "./askclaude-ui.js";
-import { askClaudeCallTags, askClaudeToolDescription, buildAskClaudeParams, resolveAskClaudeDefaults, resolveAskClaudeMode, type AskClaudeMode } from "./askclaude-schema.js";
 import { nonSystemMessages, toBridgeContext } from "./transcript.js";
-import { assertSessionCwd, forgetSessionCwd, rememberSessionCwd, rememberSummarySession, sessionCwdFor, sessionCwdProblem, sessionLoadedBridge, summarySessionFor } from "./session-cwd.js";
+import { assertSessionCwd, forgetSessionCwd, rememberSessionCwd, rememberSummarySession, sessionCwdFor, sessionCwdProblem, summarySessionFor } from "./session-cwd.js";
 import { updateUsage, type SdkUsage } from "./usage.js";
 import { rateLimitResponse } from "./rate-limit.js";
-import { bridgeRevision, packageVersion, setTraceNotifier, traceAssertReady, traceEvent, traceId, traceInput, traceQueryStart, traceSignalId, traceSnapshot, traceStrict } from "./cache-trace.js";
-
-// --- Debug logging ---
-// CLAUDE_BRIDGE_DEBUG=1 enables debug logging to the bridge log in pi's agent
-// dir (log-paths.ts), not a fixed ~/.pi/agent.
-
-const DEBUG = process.env.CLAUDE_BRIDGE_DEBUG === "1";
-
-// Applied to every Claude Code subprocess the bridge spawns — provider, AskClaude
-// and the compact summary. One place, so a guard is added once rather than three
-// times, and so a missing one is visible.
-//
-// - ENABLE_CLAUDEAI_MCP_SERVERS=0: keep the user's claude.ai-connected MCP servers
-//   out of a pi session, which serves its own tools.
-// - DISABLE_AUTO_COMPACT=1: pi owns compaction; CC compacting its own copy would
-//   diverge from pi's history, which is the source of truth for every rebuild.
-// - CLAUDE_CODE_ELEGANT_MEADOW=0: stop CC (2.1.308+) logging every API request
-//   into its session file (`api-request`, `api-request-shape`, `api-request-blob`
-//   records). CC never reads them back to build a request; they only make the
-//   file about a third larger.
-// - CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1: no update checks, MCP registry or
-//   telemetry. Set here, not on pi's process.env, so it doesn't leak into every
-//   command pi runs.
-// - CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS=1: a resumed session that ends at
-//   a tool result (after a terminating tool, or a discarded parked query) reads to CC
-//   as an interrupted turn, and behind a server flag CC inserts a "Continue from where
-//   you left off." user message ahead of pi's prompt. pi supplies every prompt, so
-//   every turn counts as too old to resume.
-// - CLAUDE_CODE_ENTRYPOINT=cli: identify Agent SDK queries as Claude Code CLI use,
-//   so Anthropic applies the user's Claude subscription rather than API credits.
-//   CC_CHILD_ENV is applied last, so this also overrides a parent session's value.
-const CC_CHILD_ENV = {
-	ENABLE_CLAUDEAI_MCP_SERVERS: "0",
-	DISABLE_AUTO_COMPACT: "1",
-	CLAUDE_CODE_ELEGANT_MEADOW: "0",
-	CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
-	CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS: "1",
-	CLAUDE_CODE_ENTRYPOINT: "cli",
-} as const;
-
-// Set by Claude Code on its own child processes (eXe(), its session-env list and
-// hook env in 2.1.308), or exported by that parent. When pi runs inside a Claude Code
-// session they describe that session, not ours: the SDK stamps its own entrypoint and
-// version only when they're unset, and CC's Bash tool runs CLAUDE_ENV_FILE's script.
-// AI_AGENT is left alone: pi overwrites it with "pi" at startup.
-const PARENT_SESSION_VARS = [
-	"CLAUDECODE", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_SESSION_ATTENDED",
-	"CLAUDE_PID", "CLAUDE_EFFORT", "TRACEPARENT", "CLAUDE_CODE_INVOKED_SKILLS", "CLAUDE_ENV_FILE",
-	"CLAUDE_CODE_ENTRYPOINT", "CLAUDE_AGENT_SDK_VERSION", "CLAUDE_CODE_EXECPATH",
-	"CLAUDE_CODE_SSE_PORT", "CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN",
-];
-
-// The bridge reads and writes Claude Code's session files through pi's own values of
-// these, so a child pointed elsewhere would resume a session the bridge never wrote.
-const SESSION_STORAGE_VARS = ["CLAUDE_CONFIG_DIR", "HOME", "USERPROFILE"];
-
-// Environment for every Claude Code subprocess. Config (ANTHROPIC_*, CLAUDE_CONFIG_DIR,
-// CLAUDE_CODE_USE_BEDROCK, ...) always passes through; parent-session markers are
-// dropped only when CLAUDECODE says pi was started from inside Claude Code. `overrides`
-// is pi's per-request provider env (a stored credential's `env`, or the caller's), which
-// takes precedence over process.env; an empty value removes the variable, since pi's
-// auth.json only allows strings. CC_CHILD_ENV goes last so its guards always hold.
-function ccChildEnv(overrides: Record<string, string> = {}, parent: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-	const storage = Object.keys(overrides).filter((name) => SESSION_STORAGE_VARS.includes(name.toUpperCase()));
-	if (storage.length) throw new Error(`claude-bridge: provider env can't set ${storage.join(", ")}; the bridge reads Claude Code's session files through pi's own values`);
-	const env: NodeJS.ProcessEnv = { ...parent };
-	if (parent.CLAUDECODE) for (const name of PARENT_SESSION_VARS) delete env[name];
-	for (const [name, value] of Object.entries(overrides)) {
-		if (value === "") delete env[name];
-		else env[name] = value;
-	}
-	return { ...env, ...CC_CHILD_ENV };
-}
-
-// Pi owns context files on the provider path, so Claude Code must not load its
-// own on top: otherwise project CLAUDE.md/AGENTS.md files arrive twice, and
-// ~/.claude/CLAUDE.md — a user persona written for a harness that is not the
-// one running — arrives at all, stamped "These instructions OVERRIDE any default
-// behavior" and outranking Pi's own AGENTS.md.
-//
-// Excludes rather than settingSources: the source gate that suppresses CLAUDE.md
-// is the same one that reads settings.json, where Bedrock/Vertex users keep
-// `env` and `apiKeyHelper`. Patterns are matched with picomatch against absolute
-// paths; the filename globs cover user, ancestor, project and .claude/ copies,
-// while rules need their own. Managed/policy memory is not excludable by design.
-const CLAUDE_MD_EXCLUDES = ["**/CLAUDE.md", "**/AGENTS.md", "**/.claude/rules/**"];
-
-// Unique per module evaluation — confirms whether subagents share module state
-const moduleInstanceId = Math.random().toString(36).slice(2, 8);
-
-function debug(...args: unknown[]) {
-	if (!DEBUG) return;
-	const logPath = debugLogPath();
-	try { mkdirSync(dirname(logPath), { recursive: true }); } catch { /* ignore */ }
-	const ts = new Date().toISOString();
-	const fmt = (a: unknown): string => {
-		if (typeof a === "string") return a;
-		if (a instanceof Error) return `${a.name}: ${a.message}${a.stack ? "\n" + a.stack : ""}`;
-		return JSON.stringify(a);
-	};
-	const msg = args.map(fmt).join(" ");
-	appendFileSync(logPath, `[${ts}] [${moduleInstanceId}] ${msg}\n`);
-}
-
-// Per-query CLI debug capture. When CLAUDE_BRIDGE_DEBUG=1, ask the Claude Code
-// CLI subprocess to write its own debug log to a file we choose, and also
-// forward its stderr into our debug stream. Drops straight into the real SDK's
-// Options — see @anthropic-ai/claude-agent-sdk sdk.d.ts:1245 (debug, debugFile,
-// stderr). Without this, CC's internal view of the world is invisible to us
-// and "No conversation found" / empty-error reports are unactionable.
-let nextCliDebugSeq = 1;
-function makeCliDebugOptions(tag: string): { debug?: boolean; debugFile?: string; stderr?: (data: string) => void } {
-	if (!DEBUG) return {};
-	const seq = nextCliDebugSeq++;
-	const ts = new Date().toISOString().replace(/[:.]/g, "-");
-	const logDir = join(dirname(debugLogPath()), "cc-cli-logs");
-	try { mkdirSync(logDir, { recursive: true }); } catch { /* ignore */ }
-	const debugFile = join(logDir, `${ts}-${tag}-${seq}.log`);
-	debug(`cli-debug: ${tag} #${seq} → ${debugFile}`);
-	return {
-		debug: true,
-		debugFile,
-		stderr: (data: string) => {
-			for (const line of data.split(/\r?\n/)) {
-				if (line) debug(`[cli-stderr ${tag}#${seq}] ${line}`);
-			}
-		},
-	};
-}
+import { BRIDGE_VERSION, packageVersion, setTraceNotifier, traceAssertReady, traceEvent, traceId, traceInput, traceQueryStart, traceSignalId, traceSnapshot, traceStrict } from "./cache-trace.js";
+import { DEBUG, debug, makeCliDebugOptions, moduleInstanceId } from "./debug.js";
+import { bundledClaudeExecutable, CC_CHILD_ENV, ccChildEnv, CLAUDE_MD_EXCLUDES, errorMessage, REASONING_TO_EFFORT, resultErrorText } from "./cc-child.js";
 
 /** Unconditional diagnostic dump — for "should never happen" paths. Creates pi's agent
  *  dir itself: callers run inside streamSimple, where a missing dir must not throw. */
@@ -186,81 +50,12 @@ function diagDump(label: string, data: Record<string, unknown>) {
 // see the "--- Provider ---" block in activate() below.
 const ACTIVE_STREAM_SIMPLE_KEY = Symbol.for("claude-bridge:activeStreamSimple");
 
-// Claude Code's own builtin tools, for the AskClaude path where CC really runs
-// them. The provider path never sees these — it starts CC with `tools: []`.
-const SDK_TO_PI_TOOL_NAME: Record<string, string> = {
-	read: "read", write: "write", edit: "edit", bash: "bash",
-};
-
 // MODELS is buildModels(getModels("anthropic")) — projection kept in models.js.
 const MODELS = buildModels(getModels("anthropic"));
 let providerSettings: NonNullable<Config["provider"]> = {};
 let longContextSettings: LongContextSettings = { plan: "pro", longContextExtraUsage: false };
 
-function resolveModel(input: string) {
-	return _resolveModel(MODELS, input);
-}
-
-// Claude Code sends rate_limit_info.resetsAt as unix *seconds*, so passing it
-// straight to `new Date()` dated a Sep 1 reset to Jan 21 1970 and printed that
-// day's local time as if it were tonight. Seconds-vs-milliseconds is decided by
-// magnitude: any plausible reset in seconds is far below the ms epoch of the
-// date this shipped. A same-day reset shows a time, anything later shows the date
-// too, since "resets at 10:13 PM" is actively misleading for a monthly bucket.
-export function formatResetsAt(resetsAt: unknown, now: Date = new Date()): string {
-	if (typeof resetsAt !== "number" || !Number.isFinite(resetsAt) || resetsAt <= 0) return "at an unknown time";
-	const date = new Date(resetsAt < 1e11 ? resetsAt * 1000 : resetsAt);
-	if (Number.isNaN(date.getTime())) return "at an unknown time";
-	return date.toDateString() === now.toDateString()
-		? `at ${date.toLocaleTimeString()}`
-		: `${date.toLocaleDateString()} at ${date.toLocaleTimeString()}`;
-}
-
-// --- Error handling ---
-
-function errorMessage(err: unknown): string {
-	if (err instanceof Error) return err.message;
-	if (err && typeof err === "object") {
-		const obj = err as Record<string, unknown>;
-		if (typeof obj.message === "string") return obj.message;
-		if (typeof obj.error === "string") return obj.error;
-		try { return JSON.stringify(err); } catch {}
-	}
-	return String(err);
-}
-
-// AskClaude mode presets — controls which CC tools are blocked per mode.
-// Only block tools that can't work (no pi TUI for user interaction).
-// Other CC tools (Agent, SendMessage, RemoteTrigger, Tasks, etc.) are intentionally not blocked.
-const ASKCLAUDE_ALWAYS_BLOCKED = [
-	"AskUserQuestion", "EnterPlanMode", "ExitPlanMode",
-	"ToolSearch", // probes for blocked tools, wastes tokens
-	"ScheduleWakeup", // no harness to fire wakeup from inside a delegated subagent
-];
-const MODE_DISALLOWED_TOOLS: Record<AskClaudeMode, string[]> = {
-	full: ASKCLAUDE_ALWAYS_BLOCKED,
-	read: [
-		...ASKCLAUDE_ALWAYS_BLOCKED,
-		"Write", "Edit", "Bash", "NotebookEdit",
-		"EnterWorktree", "ExitWorktree", "CronCreate", "CronDelete", "TeamCreate", "TeamDelete",
-	],
-	none: [
-		...ASKCLAUDE_ALWAYS_BLOCKED,
-		"Read", "Write", "Edit", "Glob", "Grep", "Bash", "Agent",
-		"NotebookEdit", "EnterWorktree", "ExitWorktree",
-		"CronCreate", "CronDelete", "TeamCreate", "TeamDelete",
-		"WebFetch", "WebSearch",
-	],
-};
-
 // --- Session persistence ---
-
-/** The session key a pi session's provider calls address. Unattributed calls
- *  (no options.sessionId — AskClaude's direct sync, or a host that omits it)
- *  cannot safely share a mirror and always import independently. */
-function sessionKey(piSessionId: string | null | undefined): string {
-	return piSessionId ?? "(none)";
-}
 
 /** Mirror of the CC conversation one pi session's turns are running on. One
  *  entry per pi session: a bridge process serves several sessions at once
@@ -292,40 +87,57 @@ const sharedSessions = sessionRegistry.states;
 const loadedSessionStates = sessionRegistry.loaded;
 const knownSessionIds = sessionRegistry.known;
 
-/** The mirror for `piSessionId`, or null when this session has none yet. A real
- *  pi session id reads its persisted pointer on first use (restart, /reload). */
+/** The mirror for `piSessionId`, or null when this session has none yet. A pi
+ *  session reads its persisted pointer on first use (restart, /reload).
+ *  Unattributed calls (a host that omits options.sessionId) cannot safely share a
+ *  mirror, so they have none and always import independently. */
 function sessionStateFor(piSessionId: string | null | undefined): SessionState | null {
-	const key = sessionKey(piSessionId);
-	if (piSessionId != null && !loadedSessionStates.has(key)) {
+	if (piSessionId == null) return null;
+	if (!loadedSessionStates.has(piSessionId)) {
 		knownSessionIds.add(piSessionId);
 		const stored = loadSessionState(piSessionId, (message) => diagDump("session_state_rejected", { piSessionId, message }));
-		loadedSessionStates.add(key);
-		if (stored) sharedSessions.set(key, stored);
+		loadedSessionStates.add(piSessionId);
+		if (stored) sharedSessions.set(piSessionId, stored);
 	}
-	return sharedSessions.get(key) ?? null;
+	return sharedSessions.get(piSessionId) ?? null;
+}
+
+/** A pi fork or clone starts from its parent's state, dirty, so its first turn
+ *  forks the parent's CC session instead of importing pi's history. Memory only:
+ *  the parent's own pointer is saved only once its child exits. */
+function inheritSessionState(parentFile: string, piSessionId: string): void {
+	let text: string;
+	try { text = readFileSync(parentFile, "utf8"); }
+	catch (error) {
+		// pi writes a session file at its first message, so a parent without one has no state.
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+		throw error;
+	}
+	const header = JSON.parse(text.split("\n", 1)[0]);
+	if (header?.type !== "session" || typeof header.id !== "string") throw new Error(`no session header in ${parentFile}`);
+	const parent = sessionStateFor(header.id);
+	if (!parent) return;
+	setSessionStateFor(piSessionId, { ...parent, ...copyRecording(parent), dirtyTail: true });
+	debug(`session_start:fork: inherited ${parent.ccSessionId} from piSession=${header.id} ${sessionTag(piSessionId)}`);
 }
 
 /** Replace (or plant) the mirror for `piSessionId`. */
-function setSessionStateFor(piSessionId: string | null | undefined, state: SessionState | null): void {
-	if (piSessionId != null) knownSessionIds.add(piSessionId);
-	loadedSessionStates.add(sessionKey(piSessionId));
-	if (state === null) sharedSessions.delete(sessionKey(piSessionId));
-	else sharedSessions.set(sessionKey(piSessionId), state);
+function setSessionStateFor(piSessionId: string, state: SessionState | null): void {
+	knownSessionIds.add(piSessionId);
+	loadedSessionStates.add(piSessionId);
+	if (state === null) sharedSessions.delete(piSessionId);
+	else sharedSessions.set(piSessionId, state);
 }
 
 // pi replaced one of its sessions' history (compact, tree) rather than appending
-// to it. Read on the tool-result path — the one provider call that never reaches
-// syncSharedSession — so a query parked at a tool boundary is discarded rather
-// than resumed (issue #101). Keyed by pi session id, not process-global: a bridge
+// to it. Copied onto that session's parked queries (armStaleContexts), whose
+// historyStale the tool-result path checks — the one provider call that never
+// reaches syncSharedSession — so a query parked at a tool boundary is discarded
+// rather than resumed (issue #101). Keyed by pi session id, not process-global: a bridge
 // process serves several pi sessions at once (subagents run their own
 // AgentSessions and can compact mid-run while the parent is parked), and
 // marking across that boundary kills healthy queries (or, worse, rebuilds the
 // parent around a compaction that never touched it).
-//
-// Holds real pi session ids only, never the "(none)" key: no production caller
-// marks with null (the rewrite events attribute via ctx.sessionManager), and
-// every reader guards on a non-null piSessionId — so a "(none)" entry could
-// never be matched or consumed, only leaked.
 const historyRewrittenBySession = new Set<string>();
 
 /** Handlers that arm rewrite staleness, one per module instance. Worktree-
@@ -342,21 +154,18 @@ const markRebuildHooks: Set<MarkRebuildHook> =
 
 /** pi mutated its messages array out from under us: force the next
  *  syncSharedSession down REBUILD, and arm the discard above. `piSession`
- *  is never null from an event handler (each pi session has its own runner).
- *  The "(none)" key still covers the mirror for a hypothetical direct caller
- *  with no session id, so such a rewrite forces the REBUILD side; the discard
- *  set holds real ids only — see the comment on historyRewrittenBySession. */
+ *  is never null from an event handler (each pi session has its own runner);
+ *  a null one marks nothing, since an unattributed caller has no mirror. */
 function markRebuildForSession(piSession: string | null, event: string): void {
 	// The rewriting session's own mirror: the rewrite changed the history it was
 	// built from, so its next sync must REBUILD rather than REUSE. Every other
 	// session's mirror stays untouched — its conversation was never rewritten.
-	const key = sessionKey(piSession);
-	const state = sharedSessions.get(key);
+	const state = piSession != null ? sharedSessions.get(piSession) : undefined;
 	if (!state) {
-		debug(`${event}: history rewritten, no session to mark yet`);
+		debug(`${event}: history rewritten, no session to mark yet ${sessionTag(piSession)}`);
 	} else {
 		state.dirtyTail = true;
-		debug(`${event}: marking dirtyTail on session ${state.ccSessionId.slice(0, 8)}`);
+		debug(`${event}: marking dirtyTail on session ${state.ccSessionId.slice(0, 8)} ${sessionTag(piSession)}`);
 	}
 	// Arming parked contexts cannot wait for delivery: the entry checks
 	// `resultCtx.historyStale`, and a rewrite usually lands *while* the query is
@@ -388,11 +197,13 @@ function sponsorMarkRebuildForSession(piSession: string | null, event: string): 
 // the provider again. Thin wrapper over extract-tool-results.js that adds per-turn
 // debug logging at the extraction boundary.
 function extractAllToolResults(context: Context): McpResult[] {
-	const { results, stopIdx } = _extractAllToolResults(context.messages as unknown as Array<{ role: string; [key: string]: unknown }>);
-	debug(`extractAllToolResults: ${results.length} results from ${context.messages.length} msgs, stopped at index ${stopIdx}`);
-	debug(`extractAllToolResults: all msg roles:`, context.messages.map((m, i) => `[${i}]${m.role}`).join(" "));
-	for (let r = 0; r < results.length; r++) {
-		debug(`extractAllToolResults: result[${r}] id=${results[r].toolCallId}${results[r].isError ? " ERROR" : ""} preview:`, JSON.stringify(results[r].content).slice(0, 150));
+	const results = _extractAllToolResults(context.messages as unknown as Array<{ role: string; [key: string]: unknown }>);
+	if (DEBUG) {
+		debug(`extractAllToolResults: ${results.length} results from ${context.messages.length} msgs`);
+		debug(`extractAllToolResults: all msg roles:`, context.messages.map((m, i) => `[${i}]${m.role}`).join(" "));
+		for (let r = 0; r < results.length; r++) {
+			debug(`extractAllToolResults: result[${r}] id=${results[r].toolCallId}${results[r].isError ? " ERROR" : ""} preview:`, JSON.stringify(results[r].content).slice(0, 150));
+		}
 	}
 	return results;
 }
@@ -412,6 +223,47 @@ function turnStart(messages: Context["messages"]): number {
 	return i;
 }
 
+/** The user messages each pi session's last request ended with, to notice when pi
+ *  never keeps them: an extension's `context` hook appending a message to every
+ *  request (issue #246). Claude Code records each copy and puts its cache marker
+ *  on it, so cutting the copy out on the next request leaves nothing cached past
+ *  the system prompt. pi hands the provider a plain user message, so the warning
+ *  can only quote it, not name the extension. */
+const sentTurns = new Map<string, { index: number; digests: string[]; texts: string[]; dropped: number }>();
+const DROPPED_TURNS_BEFORE_WARNING = 3;
+
+function noticeDroppedTurn(piSessionId: string, messages: Context["messages"]): void {
+	const start = turnStart(messages);
+	const previous = sentTurns.get(piSessionId);
+	const rewritten = historyRewrittenBySession.has(piSessionId);
+	// A retry neither adds to nor breaks the streak; a rewrite (compaction, /tree) resets it.
+	let dropped = previous && start === previous.index && !rewritten ? previous.dropped : 0;
+	if (previous && start > previous.index && !rewritten) {
+		const missing = previous.digests.findIndex((digest, i) => {
+			const now = messages[previous.index + i];
+			return now?.role !== "user" || digestMessage(now) !== digest;
+		});
+		if (missing !== -1) {
+			dropped = previous.dropped + 1;
+			const text = previous.texts[missing].replace(/\s+/g, " ").trim();
+			debug(`provider: pi did not keep a message the previous request sent (${dropped} in a row): ${text.slice(0, 80)} ${sessionTag(piSessionId)}`);
+			if (dropped === DROPPED_TURNS_BEFORE_WARNING) {
+				const quote = text.length > 60 ? `${text.slice(0, 60)}...` : text;
+				piUI?.notify(`Claude bridge: an extension adds a message to every request without saving it ("${quote}"), so every request rewrites the whole prompt cache. `
+					+ "Disable that extension, or ask its author to save the message with pi.sendMessage instead of adding it in a context hook. "
+					+ "See \"Extensions that add a message to every request\" in the pi-claude-bridge README.", "warning");
+			}
+		}
+	}
+	const turn = messages.slice(start) as UserMessage[];
+	sentTurns.set(piSessionId, {
+		index: start,
+		digests: turn.map(digestMessage),
+		texts: turn.map((m) => (typeof m.content === "string" ? m.content : messageContentToText(m.content))),
+		dropped,
+	});
+}
+
 /** Extract the current user turn as a prompt string. Returns null if the last message is not a user message. */
 function extractUserPrompt(messages: Context["messages"]): string | null {
 	const turn = messages.slice(turnStart(messages)) as UserMessage[];
@@ -424,14 +276,23 @@ function extractUserPrompt(messages: Context["messages"]): string | null {
 		.join("\n");
 }
 
-/** Extract the current user turn as ContentBlockParam[] (preserving images).
- *  Returns null if no images — caller should fall back to string prompt. */
-function extractUserPromptBlocks(messages: Context["messages"]): ContentBlockParam[] | null {
+type PromptBlock = Extract<ContentBlockParam, { type: "text" }> | { type: "image"; source: Base64ImageSource };
+
+/** Claude Code can read these as transcript records rather than an unanswered prompt. */
+function canResumeInline(prompt: string | PromptBlock[]): boolean {
+	const text = typeof prompt === "string" ? prompt : [...prompt].reverse().find((block) => block.type === "text")?.text ?? "";
+	return !text.trimStart().startsWith("/")
+		&& !/^\[Request interrupted by user(?: for tool use)?\]$/.test(text)
+		&& !/^<(?:bash-(?:input|stdout|stderr)|command-(?:name|message)|local-command-(?:stdout|stderr|caveat))>/.test(text);
+}
+
+/** Extract the current user turn, preserving images. Returns null if no images. */
+function extractUserPromptBlocks(messages: Context["messages"]): PromptBlock[] | null {
 	const turn = messages.slice(turnStart(messages)) as UserMessage[];
 	if (turn.length === 0) return null;
 
 	let hasImage = false;
-	const blocks: ContentBlockParam[] = [];
+	const blocks: PromptBlock[] = [];
 	for (const message of turn) {
 		const content: (TextContent | ImageContent)[] = typeof message.content === "string"
 			? [{ type: "text", text: message.content }]
@@ -472,44 +333,6 @@ function extractUserPromptBlocks(messages: Context["messages"]): ContentBlockPar
 	return hasImage ? blocks : null;
 }
 
-function newAssistantOutput(model: Model<any>, text: string, stopReason: AssistantMessage["stopReason"], errorMessage?: string): AssistantMessage {
-	return {
-		role: "assistant",
-		content: text ? [{ type: "text", text }] : [],
-		api: model.api,
-		provider: model.provider,
-		model: model.id,
-		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
-		stopReason,
-		...(errorMessage ? { errorMessage } : {}),
-		timestamp: Date.now(),
-	};
-}
-
-function extractIsolatedSummaryPrompt(messages: Context["messages"]): string {
-	if (messages.length !== 1 || messages[0].role !== "user") {
-		throw new Error(
-			`isolatedStreamFn: expected exactly 1 user message, got ${messages.length} ` +
-			`(${messages.map((m) => m.role).join(",")})`,
-		);
-	}
-	const promptText = extractUserPrompt(messages);
-	if (!promptText) throw new Error("isolatedStreamFn: summarization prompt is empty");
-	return promptText;
-}
-
-/** Failure text for an SDK result, or undefined when it succeeded. CC reports API failures
- *  (429 capacity, overload, prompt-too-long) with `is_error` on an otherwise success-shaped
- *  result; the dedicated error subtypes carry `errors` instead. */
-function resultErrorText(message: SDKMessage): string | undefined {
-	const result = message as SDKMessage & { subtype?: string; is_error?: boolean; result?: string; errors?: unknown; error?: unknown };
-	if (result.subtype === "success") return result.is_error ? result.result || "Claude Code reported an error" : undefined;
-	if (Array.isArray(result.errors) && result.errors.length) return result.errors.map(String).join("\n");
-	if (typeof result.error === "string") return result.error;
-	return `Claude Code failed: ${result.subtype ?? "unknown result"}`;
-}
-
 /** Name a failure as a rate limit when a rejection preceded it.
  *
  *  pi has no typed rate-limit error — `stopReason` is only ever `"error"` and the sole carrier
@@ -530,6 +353,22 @@ function describeRateLimitFailure(rejection: { rateLimitType?: string; resetsAt?
 	return `Claude quota exceeded — rate limit${kind}${resets}: ${failure}`;
 }
 
+/** A rate-limit reset for a notice. resetsAt is Unix seconds (unit undocumented in the SDK;
+ *  observed); a milliseconds value is accepted too. A reset on another day carries its date,
+ *  since a weekly window can reset days away (fork). */
+export function formatResetsAt(resetsAt: unknown, now: Date = new Date()): string {
+	if (typeof resetsAt !== "number" || !Number.isFinite(resetsAt) || resetsAt <= 0) return "at an unknown time";
+	const date = new Date(resetsAt < 1e11 ? resetsAt * 1000 : resetsAt);
+	if (Number.isNaN(date.getTime())) return "at an unknown time";
+	return date.toDateString() === now.toDateString()
+		? `at ${date.toLocaleTimeString()}`
+		: `${date.toLocaleDateString()} at ${date.toLocaleTimeString()}`;
+}
+
+/** Why Anthropic would bill or refuse Extra Usage with the plan limit not reached: it
+ *  classifies some system prompts as a third-party app's (diag/EXTRA-USAGE-400.md). */
+const THIRD_PARTY_SUSPECT = "no plan limit was reported as reached, so Anthropic may have read the system prompt as a third-party app";
+
 /** Reports to the call that owns the open stream, before its next event, as pi's own
  *  providers do. A failing consumer must not end the turn it is observing. */
 async function reportHeldRateLimit(c: QueryContext, model: Model<any>): Promise<void> {
@@ -543,9 +382,27 @@ async function reportHeldRateLimit(c: QueryContext, model: Model<any>): Promise<
 	}
 }
 
+/** `context` must already be in bridge shape (toBridgeContext). */
 function isolatedStreamFn(model: Model<any>, context: Context, options?: SimpleStreamOptions, traceCallId?: string): AssistantMessageEventStream {
 	const stream = createAssistantMessageEventStream();
 	void runIsolatedSummary(model, context, options, stream, traceCallId);
+	return stream;
+}
+
+/** Entry point for extensions that call pi-ai's complete()/stream() directly with a
+ *  bridge model (session_query, pi-session-summary). Such a call is not part of pi's
+ *  conversation even when it carries that conversation's sessionId, so it never touches
+ *  the conversation's Claude Code session: a one-shot text prompt runs on the isolated
+ *  path, anything else fails on the stream. */
+function streamDirectCall(model: Model<any>, context: Context, options?: SimpleStreamOptions): AssistantMessageEventStream {
+	const bridgeContext = toBridgeContext(context);
+	const [message, ...rest] = bridgeContext.messages;
+	const oneShot = !bridgeContext.tools?.length && rest.length === 0 && message?.role === "user"
+		&& (typeof message.content === "string" || message.content.every((block) => block.type === "text"));
+	if (oneShot) return isolatedStreamFn(model, bridgeContext, options);
+	const stream = createAssistantMessageEventStream();
+	const error = newAssistantOutput(model, "", "error", "claude-bridge: direct pi-ai calls support only a single text user message with no tools");
+	queueMicrotask(() => endStream(stream, { type: "error", reason: "error", error }));
 	return stream;
 }
 
@@ -556,11 +413,6 @@ async function runIsolatedSummary(
 	stream: AssistantMessageEventStream,
 	traceCallId?: string,
 ): Promise<void> {
-	// pi delivers compaction/branch-summary requests as a transcript: the summarization
-	// prompt folded into a leading system message ahead of the lone user message
-	// (issue #106). toBridgeContext restores the prompt/tools fields the extraction
-	// assertion below assumes; the summarization prompt still reaches CC as its systemPrompt.
-	context = toBridgeContext(context);
 	let sdkQuery: ReturnType<typeof query> | undefined;
 	let wasAborted = false;
 	const traceQueryId = traceId("summary");
@@ -569,42 +421,46 @@ async function runIsolatedSummary(
 		void sdkQuery?.interrupt().catch(() => {});
 		try { sdkQuery?.close(); } catch {}
 	};
+	const endAborted = () => {
+		debug("compact summary: aborted");
+		endStream(stream, { type: "error", reason: "aborted", error: newAssistantOutput(model, "", "aborted", "Operation aborted") });
+	};
 
 	try {
-		// One-off summarizer calls (compaction, branch summary, turn prefix, bug report —
-		// anything routed through pi's completeSummarization) are marked cacheRetention:
-		// "none". Any of them may appear in a future pi release without a bridge change,
-		// so route on the marker, not on which summarizer is calling. Non-summarizer calls
-		// must still match the [system,user] compaction shape exactly.
-		const isOneOffSummary = options?.cacheRetention === "none";
-		const promptText = isOneOffSummary
-			? extractUserPrompt(context.messages)
-			: extractIsolatedSummaryPrompt(context.messages);
+		if (options?.signal?.aborted) return endAborted();
+		const promptText = extractUserPrompt(context.messages);
 		if (!promptText) throw new Error("runIsolatedSummary: one-off summary without a user prompt (last message is not user?)");
 		const cwd = sessionCwdFor(summarySessionFor(options?.signal) ?? options?.sessionId);
 		assertSessionCwd(cwd);
-		const compactProviderSettings = loadConfig(cwd).provider;
-		const claudeExecutable = compactProviderSettings?.pathToClaudeCodeExecutable;
+		const claudeExecutable = providerSettings.pathToClaudeCodeExecutable || bundledClaudeExecutable();
 		const cliModel = claudeCodeModelId(model, longContextSettings);
 		// Honour the caller's reasoning level, same mapping as the provider path.
 		const effort = effortForReasoning(model, options?.reasoning);
-		debug(`compact summary: spawn model=${cliModel} registeredModel=${model.id} effort=${effort ?? "default"} promptLen=${promptText.length}`);
+		const thinking = thinkingForReasoning(model, options?.reasoning);
+		debug(`compact summary: spawn model=${cliModel} registeredModel=${model.id} effort=${effort ?? "default"}${thinking ? " thinking=disabled" : ""} promptLen=${promptText.length}`);
 
 		sdkQuery = queryImpl({
 			prompt: promptText,
 			options: {
 				cwd,
 				env: traceQueryStart(traceQueryId, { kind: "isolated-summary", callId: traceCallId, model: cliModel }, ccChildEnv(options?.env)),
-				settings: { autoMemoryEnabled: false },
+				// User settings as on the provider path (auth via env/apiKeyHelper, model
+				// routing), but no customizations: this is a one-off call with the caller's own
+				// prompt. --safe-mode drops CLAUDE.md, skills, plugins, hooks and custom output
+				// styles (managed policy still applies); outputStyle covers built-in ones such
+				// as "Concise"; --disable-slash-commands keeps a prompt that starts with "/" literal.
+				settings: { outputStyle: "default" },
+				extraArgs: { "safe-mode": null, "disable-slash-commands": null },
 				tools: [],
 				strictMcpConfig: true,
-				settingSources: [] as SettingSource[],
+				settingSources: ["user"] as SettingSource[],
 				skills: [],
 				persistSession: false,
 				systemPrompt: context.systemPrompt,
 				model: cliModel,
 				maxTurns: 1,
 				...(effort ? { effort } : {}),
+				...(thinking ? { thinking } : {}),
 				...(claudeExecutable ? { pathToClaudeCodeExecutable: claudeExecutable } : {}),
 				...makeCliDebugOptions("compact-summary"),
 			},
@@ -618,6 +474,7 @@ async function runIsolatedSummary(
 		let assistantText = "";
 		let finalText = "";
 		let errorText: string | undefined;
+		let usage: SdkUsage | undefined;
 		let firstEventLogged = false;
 
 		for await (const message of sdkQuery) {
@@ -633,36 +490,32 @@ async function runIsolatedSummary(
 				}
 			} else if (message.type === "result") {
 				logServedContextWindow("compact summary", message, model);
+				usage = message.usage;
 				errorText = resultErrorText(message);
 				if (!errorText && message.subtype === "success") finalText = message.result || assistantText;
 			}
 		}
 
-		if (wasAborted) {
-			const output = newAssistantOutput(model, "", "aborted", "Operation aborted");
-			debug("compact summary: aborted");
-			stream.push({ type: "error", reason: "aborted", error: output });
-			stream.end();
-			return;
-		}
+		if (wasAborted) return endAborted();
 
 		const text = finalText || assistantText;
 		if (errorText || !text.trim()) {
 			const msg = errorText ?? "Claude Code summary returned empty text";
 			debug(`compact summary: error ${msg}`);
-			stream.push({ type: "error", reason: "error", error: newAssistantOutput(model, "", "error", msg) });
-			stream.end();
+			endStream(stream, { type: "error", reason: "error", error: newAssistantOutput(model, "", "error", msg) });
 			return;
 		}
 
 		debug(`compact summary: done textLen=${text.length}`);
-		stream.push({ type: "done", reason: "stop", message: newAssistantOutput(model, text, "stop") });
-		stream.end();
+		const output = newAssistantOutput(model, text, "stop");
+		if (usage) recordUsage(output, usage, model, null);
+		endStream(stream, { type: "done", reason: "stop", message: output });
 	} catch (err) {
+		// Closing the query on abort can reject the iteration.
+		if (wasAborted) return endAborted();
 		const msg = errorMessage(err);
 		debug("runIsolatedSummary threw; pushing terminal error", err);
-		stream.push({ type: "error", reason: "error", error: newAssistantOutput(model, "", "error", msg) });
-		stream.end();
+		endStream(stream, { type: "error", reason: "error", error: newAssistantOutput(model, "", "error", msg) });
 	} finally {
 		options?.signal?.removeEventListener("abort", onAbort);
 		if (sdkQuery) traceEvent("query-end", { queryId: traceQueryId, aborted: wasAborted });
@@ -675,10 +528,12 @@ interface SyncResult {
 	targetSessionId: string;
 	created: boolean;
 	forkAt?: string;
+	/** UUID of the trailing user prompt written into the session file for Claude
+	 *  Code's interrupted-prompt resume, when priors ended at a user/tool_result record. */
+	inlinePromptUuid?: string;
 	recorded: Recording;
 	/** Identity token, retained until progress/completion commits this query. */
 	state: SessionState | null;
-	writable: boolean;
 }
 
 // Children that are stopping or finishing, registered before their state is
@@ -741,6 +596,7 @@ function safeRealpath(p: string): string {
 // class of bugs where pi writes to ~/.claude/projects/<X> but CC SDK reads
 // from ~/.claude/projects/<Y> (symlinks, CLAUDE_CONFIG_DIR, hash mismatch).
 function debugSessionPaths(label: string, cwd: string, jsonlPath: string): void {
+	if (!DEBUG) return;
 	const realCwd = safeRealpath(cwd);
 	let fileSize: number | null = null;
 	let fileExists = false;
@@ -757,21 +613,23 @@ function debugSessionPaths(label: string, cwd: string, jsonlPath: string): void 
 }
 
 // Compare pi's values, then retain CC's own records up to the last valid cut.
+// `promptDigest` hashes the provider's whole system prompt plus the preset setting; a
+// change takes a full import, the only path on which CC records a new one.
 function syncSharedSession(
 	messages: Context["messages"],
 	cwd: string,
-	customToolNameToSdk?: Map<string, string>,
-	modelId = "",
-	piSessionId?: string | null,
-	traceCallId?: string,
-	writable = piSessionId != null,
-	forkCurrent = false,
+	customToolNameToSdk: Map<string, string>,
+	modelId: string,
+	piSessionId: string | null,
+	traceCallId: string | undefined,
+	promptDigest: string,
+	inlinePrompt?: string | PromptBlock[],
 ): SyncResult {
-	let state = piSessionId != null ? sessionStateFor(piSessionId) : null;
+	let state = sessionStateFor(piSessionId);
 	const before = state;
 	const history = nonSystemMessages(messages);
 	const priors = history.slice(0, turnStart(history));
-	const compared = state ? compareHistory(digestMessages(priors), state) : { commonPrefix: 0, cutCount: 0, equal: false };
+	const compared = state ? compareHistory(priors, state) : { commonPrefix: 0, cutCount: 0, equal: false };
 	let missingFile = false;
 	if (state) {
 		try { statSync(getSessionPath(state.ccSessionId, state.cwd, process.env.CLAUDE_CONFIG_DIR)); }
@@ -779,23 +637,34 @@ function syncSharedSession(
 			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 			missingFile = true;
 			debug(`sync: missing transcript ${state.ccSessionId} in recorded cwd=${state.cwd}; importing pi history`);
-			if (writable) {
-				setSessionStateFor(piSessionId, null);
-				deleteSessionState(piSessionId!);
-			}
+			setSessionStateFor(piSessionId!, null);
+			deleteSessionState(piSessionId!);
 			state = null;
 		}
 	}
 	const cwdChanged = Boolean(state && safeRealpath(state.cwd) !== safeRealpath(cwd));
-	if (forkCurrent && state && state.model === modelId && !cwdChanged) {
-		Object.assign(compared, compareHistory(state.digests, state));
+	const promptChanged = Boolean(state && state.promptDigest !== promptDigest);
+	if (promptChanged) debug(`sync: system prompt changed; importing pi history ${sessionTag(piSessionId)}`);
+	const lastPrior = inlinePrompt === undefined ? undefined : [...priors].reverse().find((m) => m.role !== "assistant" || visibleReply(m.content));
+	const mayInline = lastPrior !== undefined && lastPrior.role !== "assistant";
+	// A stdin resume after a recorded hidden reply would replay CC's retry prompt.
+	let stdinAfterHiddenReply = false;
+	if (state && compared.equal && !mayInline) {
+		let recordedTail = priors.length - 1;
+		while (recordedTail >= 0 && state.uuids[recordedTail] === null) recordedTail--;
+		const priorTail = priors[recordedTail];
+		stdinAfterHiddenReply = priorTail?.role === "assistant" && !visibleReply(priorTail.content);
 	}
-	const row = piSessionId == null ? 0 : !state ? (priors.length ? 2 : 1) : state.model !== modelId ? 3
-		: cwdChanged ? 5 : forkCurrent ? (compared.cutCount ? 6 : 5)
-		: compared.equal && !state.dirtyTail ? 4 : !compared.cutCount ? 5 : compared.cutCount === priors.length ? 6 : 7;
-	const reason = piSessionId == null ? "unattributed-history" : missingFile ? "missing-transcript" : !state ? "no-state"
-		: state.model !== modelId ? "model-changed" : cwdChanged ? "cwd-changed" : forkCurrent ? "askclaude-fork"
-		: row === 4 ? "equal-digests" : state.dirtyTail && compared.equal ? "dirty-tail" : "history-difference";
+	let row = piSessionId == null ? 0 : !state ? (priors.length ? 2 : 1) : state.model !== modelId || promptChanged ? 3
+		: cwdChanged ? 5
+		: compared.equal && !state.dirtyTail && !stdinAfterHiddenReply ? 4 : !compared.cutCount ? 5 : compared.cutCount === priors.length ? 6 : 7;
+	// An inline prompt needs a fresh file: reuse may include a later CC reply,
+	// and a fork's resumeSessionAt suppresses interrupted-prompt resume (#274).
+	const writeInlinePrefix = mayInline && (row === 4 || row === 6);
+	if (writeInlinePrefix) row = compared.cutCount ? 7 : 5;
+	const reason = writeInlinePrefix ? "inline-prompt" : piSessionId == null ? "unattributed-history" : missingFile ? "missing-transcript" : !state ? "no-state"
+		: state.model !== modelId ? "model-changed" : promptChanged ? "prompt-changed" : cwdChanged ? "cwd-changed"
+		: row === 4 ? "equal-digests" : compared.equal ? (state.dirtyTail ? "dirty-tail" : "stdin-after-hidden-reply") : "history-difference";
 	const decision = (path: string, after: string) => {
 		traceStrict("decision", {
 			callId: traceCallId, piSessionId: piSessionId ?? null, row, path, reason,
@@ -803,40 +672,52 @@ function syncSharedSession(
 			ccSessionBefore: before?.ccSessionId ?? null, ccSessionAfter: after, priors: priors.length,
 			dirtyTail: Boolean(state?.dirtyTail), missingFile, cwdChanged, cwd, mirrorCwd: before?.cwd ?? null,
 		});
-		debug(`syncResult: path=${path} sessionId=${after} priors=${priors.length} commonPrefix=${compared.commonPrefix} cutCount=${compared.cutCount} row=${row}`);
+		debug(`syncResult: path=${path} sessionId=${after} from=${before?.ccSessionId ?? "none"} priors=${priors.length} commonPrefix=${compared.commonPrefix} cutCount=${compared.cutCount} row=${row} ${sessionTag(piSessionId)}`);
 	};
 	if (row === 4) {
 		decision("reuse", state!.ccSessionId);
-		return { sessionId: state!.ccSessionId, targetSessionId: state!.ccSessionId, created: false, recorded: copyRecording(state!), state, writable };
+		return { sessionId: state!.ccSessionId, targetSessionId: state!.ccSessionId, created: false, recorded: copyRecording(state!), state };
 	}
 	if (state) traceSnapshot({ callId: traceCallId, ccSession: state.ccSessionId, cwd: state.cwd, reason: "rebuild-rotate", writer: "no-known-writer" }, true);
 	const session = createSession({ projectPath: cwd, claudeDir: process.env.CLAUDE_CONFIG_DIR, model: modelId });
 	const targetSessionId = session.sessionId;
 	let recorded: Recording;
-	let records = 0;
+	let prefix: ReturnType<typeof readTranscript> = [];
+	let parentUuid: string | undefined;
 	if (row === 6 || row === 7) {
 		const transcript = readTranscript(state!);
 		const cut = resolveRecordingCut(transcript, state!, compared.cutCount);
 		recorded = prefixRecording(state!, compared.cutCount);
 		if (row === 6) {
 			decision("fork", targetSessionId);
-			return { sessionId: state!.ccSessionId, targetSessionId, created: true, forkAt: cut.uuid, recorded, state, writable };
+			return { sessionId: state!.ccSessionId, targetSessionId, created: true, forkAt: cut.uuid, recorded, state };
 		}
-		const suffix = importHistory(session, priors.slice(compared.cutCount), customToolNameToSdk, collectCarriedAttachments(transcript.slice(cut.index + 1)));
+		const rest = priors.slice(compared.cutCount);
+		const replaced = transcript.slice(cut.index + 1);
+		const suffix = importHistory(session, rest, customToolNameToSdk, collectCarriedAttachments(replaced), recordedToolResults(replaced, state!.digests, rest));
 		recorded = { digests: [...recorded.digests, ...suffix.digests], uuids: [...recorded.uuids, ...suffix.uuids], cuttable: [...recorded.cuttable, ...suffix.cuttable] };
-		records = savePrefixSession(session, transcript.slice(0, cut.index + 1), cut.uuid);
+		prefix = transcript.slice(0, cut.index + 1);
+		parentUuid = cut.uuid;
 	} else {
-		// Nothing is kept, but the old transcript's @file expansions still belong to
-		// prompts pi kept unchanged (placeCarriedAttachments checks each one).
-		recorded = importHistory(session, priors, customToolNameToSdk, state ? collectCarriedAttachments(readTranscript(state)) : []);
-		session.save();
-		records = session.records.length;
+		// Nothing is kept, but the old transcript's @file expansions and tool results
+		// still belong to messages pi kept unchanged.
+		const transcript = state ? readTranscript(state) : [];
+		recorded = importHistory(session, priors, customToolNameToSdk, collectCarriedAttachments(transcript), recordedToolResults(transcript, state?.digests ?? [], priors));
 	}
+	// History repair can move results ahead of a steer or drop an unmatched
+	// result. Decide from the records CC will read, not the last pi message.
+	let inlinePromptUuid: string | undefined;
+	if (mayInline) {
+		const tail = [...prefix, ...session.records].reverse().find((r) => r.type === "user" || (r.type === "assistant" && visibleReply((r as AssistantRecord).message.content)));
+		if (tail?.type === "user") inlinePromptUuid = session.addUserMessage(inlinePrompt);
+	}
+	if (!parentUuid) session.save();
+	const records = parentUuid ? savePrefixSession(session, prefix, parentUuid) : session.records.length;
 	if (records) verifyWrittenSession(session.jsonlPath, targetSessionId, records, cwd);
 	decision(row === 7 ? "prefix-write" : records ? "rebuild" : "clean-start", targetSessionId);
 	traceEvent("rebuild-written", { callId: traceCallId, piSessionId: piSessionId ?? null, ccSessionAfter: targetSessionId, records });
 	debugSessionPaths(targetSessionId.slice(0, 8), cwd, session.jsonlPath);
-	return { sessionId: records ? targetSessionId : null, targetSessionId, created: true, recorded, state, writable };
+	return { sessionId: records ? targetSessionId : null, targetSessionId, created: true, ...(inlinePromptUuid ? { inlinePromptUuid } : {}), recorded, state };
 }
 
 // The SDK's query(), or a test double (see setQuery).
@@ -847,7 +728,7 @@ export const __test = {
 	setQuery(fn: typeof query | null) {
 		queryImpl = fn ?? query;
 	},
-	resetSharedSession(piSessionId?: string | null) {
+	resetSharedSession(piSessionId?: string) {
 		// No id: full reset (the pre-map semantics — tests start from a blank slate),
 		// including the persisted pointers of ids this process used, and only those.
 		if (piSessionId === undefined) {
@@ -857,10 +738,12 @@ export const __test = {
 			loadedSessionStates.clear();
 		} else {
 			setSessionStateFor(piSessionId, null);
-			if (piSessionId !== null) deleteSessionState(piSessionId);
+			deleteSessionState(piSessionId);
 		}
 		historyRewrittenBySession.clear();
+		sentTurns.clear();
 	},
+	noticeDroppedTurn,
 	/** A restart: drop memory, keep every persisted pointer. */
 	forgetSessionMemory() {
 		sharedSessions.clear();
@@ -871,24 +754,30 @@ export const __test = {
 	armStaleContexts,
 	discardRewrittenQuery,
 	contextForToolResults,
-	isQueryAbandoned: (q: object) => abandonedQueries.has(q),
 	get activeQueryContexts() {
 		return activeQueryContexts;
 	},
-	setSharedSession(piSessionId: string | null, state: SessionState | null) {
+	setSharedSession(piSessionId: string, state: SessionState | null) {
 		setSessionStateFor(piSessionId, state);
 	},
-	getSharedSession(piSessionId: string | null = null) {
+	getSharedSession(piSessionId: string) {
 		return sessionStateFor(piSessionId);
 	},
 	setPiUI(ui: ExtensionUIContext | null) {
 		piUI = ui;
 	},
+	resetAskClaudeWarning() {
+		askClaudeWarningShown = false;
+	},
+	resetRateLimitWarn() {
+		rateLimitWarnings.clear();
+		warnedUnplannedOverage = false;
+	},
 	toBridgeContext,
 	isolatedStreamFn,
 	effortForReasoning,
+	thinkingForReasoning,
 	syncSharedSession,
-	promptAndWait,
 	extractUserPromptBlocks,
 	consumeQuery,
 	finalizeCurrentStream,
@@ -898,21 +787,9 @@ export const __test = {
 	CC_CHILD_ENV,
 	ccChildEnv,
 	buildMcpServers,
-	get promptCaptures() {
-		return promptCaptures;
-	},
 };
 
 // --- Provider helpers: tool name mapping ---
-
-// AskClaude path: CC runs its own tools, so builtin names are real.
-function mapToolName(name: string): string {
-	const normalized = name.toLowerCase();
-	const builtin = SDK_TO_PI_TOOL_NAME[normalized];
-	if (builtin) return builtin;
-	if (normalized.startsWith(MCP_TOOL_PREFIX)) return name.slice(MCP_TOOL_PREFIX.length);
-	return name;
-}
 
 // Provider path: the query runs with `tools: []`, so the only tools CC can
 // legitimately call are the pi tools we serve over MCP. Any other name is the
@@ -923,8 +800,10 @@ function mapToolName(name: string): string {
 // dispatched (real side effects) and, because the retry carries a fresh
 // tool_use id, left the handler for the retry with no result to release it:
 // pi's result arrived keyed to the dead id, and both sides deadlocked.
+// Names match exactly: CC dispatches only the name we serve, so a served name
+// in the wrong case is one of these too.
 function piToolNameFor(name: string, customToolNameToPi: Map<string, string>): string | undefined {
-	return customToolNameToPi.get(name) ?? customToolNameToPi.get(name.toLowerCase());
+	return customToolNameToPi.get(name);
 }
 
 // Renames for Claude Code SDK param names that differ from pi's native names.
@@ -971,46 +850,15 @@ setTraceNotifier((message) => {
 	debug(message);
 	piUI?.notify(message, "error");
 });
-let piMode: ExtensionContext["mode"] | null = null;
 const activeQueryContexts = new Set<QueryContext>();
 
-// Defaults that silently cost the user something (no Opus 1M on Max) are
-// announced once. Deferred to the first bridge query rather
-// than session_start: the notice persists a flag to the global config, and
-// firing it on startup would write that file for every pi session that merely
-// has this extension installed. One message, because consecutive info notifies
-// overwrite each other in the TUI.
-let pendingNotices: string[] = [];
+// Whoever had the old askClaude setting on lost the tool on upgrade. Warned at most once
+// per module instance, which pi's per-session reruns of the factory below share.
+let askClaudeWarningShown = false;
 
-function showStartupNoticeOnce(): void {
-	// `hasUI` is true in RPC mode too — it means dialogs are possible, not that a
-	// human is watching. Only a terminal user can act on this.
-	if (pendingNotices.length === 0 || piMode !== "tui") return;
-	const notices = pendingNotices;
-	pendingNotices = [];
-	const path = markStartupNoticeShown();
-	// pi wraps the whole notify string in the theme's dim foreground; the inner reset
-	// drops back to the terminal default rather than dim, which is fine here.
-	const title = `\x1b[33mWelcome to pi-claude-bridge\x1b[39m — settings live in ${path}`;
-	const bullets = [...notices, "This message only appears once. See README.md for more."].map((n) => `• ${n}`);
-	piUI?.notify([title, ...bullets, "─".repeat(64)].join("\n"), "info");
-}
-
-// Captures of what pi assembled per agent; see src/prompt-capture.ts for why this
-// is keyed rather than held in a single slot. One process-wide instance, shared
-// across every extension module instance: isolated subagents re-evaluate this
-// module, and the pinned stream they all route through resolves against it.
-const promptCaptures = sharedPromptCaptures((diagnostic) => {
-	const first = diagnostic.matches[0];
-	debug(
-		`prompt-capture: no match for ${diagnostic.systemPrompt.length}-char system prompt. `
-		+ (first
-			? `closest known (${first.key.length}-char) shares its first ${first.firstDivergent} chars and diverges at offset ${first.firstDivergent}: `
-			  + JSON.stringify(diagnostic.systemPrompt.slice(first.firstDivergent - 40, first.firstDivergent + 60))
-			: "no known captures to compare against."
-		) + ` known keys=${diagnostic.matches.length}`,
-	);
-});
+// Share notice dedupe across queries and sessions, but track each plan window separately.
+const rateLimitWarnings = new Map<string | undefined, { resetsAt?: number; step: number; threshold?: number }>();
+let warnedUnplannedOverage = false;
 
 /** Close every query a shutting-down pi session still holds, keeping its progress
  *  for a later resume. Scoped to that session: subagents run in the parent's
@@ -1053,25 +901,19 @@ function contextForToolResults(results: McpResult[], piSessionId: string | null)
 	return undefined;
 }
 
-function resolveMcpTools(context: Context, excludeToolName?: string): {
+function resolveMcpTools(context: Context): {
 	mcpTools: Tool[];
 	customToolNameToSdk: Map<string, string>;
 	customToolNameToPi: Map<string, string>;
 } {
-	const mcpTools: Tool[] = [];
+	const mcpTools = context.tools ?? [];
 	const customToolNameToSdk = new Map<string, string>();
 	const customToolNameToPi = new Map<string, string>();
-
-	if (!context.tools) return { mcpTools, customToolNameToSdk, customToolNameToPi };
-
-	for (const tool of context.tools) {
-		if (tool.name === excludeToolName) continue;
+	for (const tool of mcpTools) {
 		const sdkName = `${MCP_TOOL_PREFIX}${tool.name}`;
-		mcpTools.push(tool);
 		customToolNameToSdk.set(tool.name, sdkName);
 		customToolNameToSdk.set(tool.name.toLowerCase(), sdkName);
 		customToolNameToPi.set(sdkName, tool.name);
-		customToolNameToPi.set(sdkName.toLowerCase(), tool.name);
 	}
 
 	return { mcpTools, customToolNameToSdk, customToolNameToPi };
@@ -1094,6 +936,7 @@ function buildMcpServers(tools: Tool[], queryCtx: QueryContext): Record<string, 
 		description: tool.description,
 		inputSchema: tool.parameters,
 		handler: async (toolCallId: string) => {
+			queryCtx.dispatchedToolCalls.add(toolCallId);
 			if (queryCtx.pendingResults.has(toolCallId)) {
 				const result = queryCtx.pendingResults.get(toolCallId)!;
 				queryCtx.pendingResults.delete(toolCallId);
@@ -1111,12 +954,18 @@ function buildMcpServers(tools: Tool[], queryCtx: QueryContext): Record<string, 
 
 // --- Usage helpers ---
 
+// One process serves several pi sessions at once (in-process subagents), so log
+// lines diag/audit-cache.mjs pairs on carry the pi session they belong to.
+function sessionTag(piSessionId: string | null | undefined): string {
+	return `piSession=${piSessionId ?? "none"}`;
+}
+
 // The counter mapping lives in usage.ts; the debug line is this side's job, so every
 // call site logs the same way rather than three times over.
-function recordUsage(output: AssistantMessage, usage: SdkUsage, model: Model<any>): void {
+function recordUsage(output: AssistantMessage, usage: SdkUsage, model: Model<any>, piSessionId: string | null): void {
 	const { cachePct, reasoning } = updateUsage(output, usage, model);
 	const reasoningText = reasoning == null ? "" : ` reasoning=${reasoning}`;
-	debug(`usage: in=${output.usage.input} out=${output.usage.output} cacheRead=${output.usage.cacheRead} cacheWrite=${output.usage.cacheWrite} total=${output.usage.totalTokens}${reasoningText} cachePct=${cachePct}% model=${model.id}`);
+	debug(`usage: in=${output.usage.input} out=${output.usage.output} cacheRead=${output.usage.cacheRead} cacheWrite=${output.usage.cacheWrite} total=${output.usage.totalTokens}${reasoningText} cachePct=${cachePct}% model=${model.id} ${sessionTag(piSessionId)}`);
 }
 
 // Log the *served* context window reported by an SDK result message
@@ -1126,11 +975,12 @@ function recordUsage(output: AssistantMessage, usage: SdkUsage, model: Model<any
 // The result message's modelUsage is otherwise discarded; this makes the
 // gap observable. See issue #18.
 function logServedContextWindow(label: string, message: SDKMessage, model: Model<any>): void {
+	if (!DEBUG) return;
 	const modelUsage = (message as any).modelUsage as Record<string, { contextWindow?: number; maxOutputTokens?: number }> | undefined;
 	if (!modelUsage) return;
-	// modelUsage accumulates across a resumed session, so after a /model switch
-	// it still lists the earlier model. Log only the current one; fall back to
-	// every entry if CC keyed it in a form we don't recognize.
+	// modelUsage accumulates across a resumed session, so after a /model switch it still
+	// lists the earlier model. Log only the current one; fall back to every entry if CC
+	// keyed it in a form we don't recognize.
 	const entries = Object.entries(modelUsage);
 	const current = entries.filter(([k]) => k.replace(/\[1m\]$/i, "") === model.id);
 	for (const [k, v] of current.length > 0 ? current : entries) {
@@ -1139,11 +989,6 @@ function logServedContextWindow(label: string, message: SDKMessage, model: Model
 }
 
 // --- Effort level mapping ---
-// Pi reasoning levels → CC SDK effort levels
-
-const REASONING_TO_EFFORT: Record<string, EffortLevel> = {
-	minimal: "low", low: "low", medium: "medium", high: "high", xhigh: "max", max: "max",
-};
 
 const VALID_EFFORTS = new Set<string>(["low", "medium", "high", "xhigh", "max"]);
 
@@ -1157,9 +1002,24 @@ const VALID_EFFORTS = new Set<string>(["low", "medium", "high", "xhigh", "max"])
 // level CC accepts.
 function effortForReasoning(model: Model<any>, reasoning: string | undefined): EffortLevel | undefined {
 	if (!reasoning) return undefined;
-	const mapped = model.thinkingLevelMap?.[reasoning];
+	const mapped = thinkingLevelMap(model)?.[reasoning];
 	if (mapped === undefined) return REASONING_TO_EFFORT[reasoning];
 	return VALID_EFFORTS.has(mapped as EffortLevel) ? mapped as EffortLevel : undefined;
+}
+
+// Pi sends no reasoning level when thinking is off, and Claude Code then applies
+// its own default (thinking on). Disable thinking the way pi-ai's Anthropic
+// provider does: for reasoning models, unless the model's thinkingLevelMap marks
+// "off" unsupported (null), as on models that always think.
+function thinkingForReasoning(model: Model<any>, reasoning: string | undefined): ThinkingConfig | undefined {
+	if (reasoning || !model.reasoning || thinkingLevelMap(model)?.off === null) return undefined;
+	return { type: "disabled" };
+}
+
+// pi-ai derives ThinkingLevelMap from a pi-schema schema, which types as `unknown`
+// without strictNullChecks (off in this repo).
+function thinkingLevelMap(model: Model<any>): Partial<Record<string, string | null>> | undefined {
+	return model.thinkingLevelMap as Partial<Record<string, string | null>> | undefined;
 }
 
 // --- Provider helpers: misc ---
@@ -1170,11 +1030,6 @@ function mapStopReason(reason: string | undefined): "stop" | "length" | "toolUse
 		case "max_tokens": return "length";
 		case "end_turn": default: return "stop";
 	}
-}
-
-function parsePartialJson(input: string, fallback: Record<string, unknown>): Record<string, unknown> {
-	if (!input) return fallback;
-	try { return JSON.parse(input); } catch { return fallback; }
 }
 
 
@@ -1193,8 +1048,36 @@ function parsePartialJson(input: string, fallback: Record<string, unknown>): Rec
 
 const completedStreams = new WeakSet<object>();
 
-function markStreamComplete(stream: AssistantMessageEventStream | null): void {
-	if (stream) completedStreams.add(stream as object);
+/** Push a stream's terminal event and end it. Marked complete before end():
+ *  claimCurrentPiStream's stale-stream warning and bindRunSignal read the mark. */
+function endStream(stream: AssistantMessageEventStream, event: AssistantMessageEvent): void {
+	stream.push(event);
+	completedStreams.add(stream);
+	stream.end();
+}
+
+/** End the context's current pi stream with `event` and detach it. The caller
+ *  must have checked that there is one. */
+function endCurrentPiStream(c: QueryContext, event: AssistantMessageEvent): void {
+	endStream(c.currentPiStream!, event);
+	c.currentPiStream = null;
+}
+
+/** The turn stopped on a tool call: end pi's stream so pi runs the tool. */
+function endToolUseTurn(c: QueryContext): void {
+	c.turnOutput!.stopReason = "toolUse";
+	recordAssistantEmission(c);
+	endCurrentPiStream(c, { type: "done", reason: "toolUse", message: c.turnOutput! });
+}
+
+/** Append a complete text block to the turn and stream it to pi. */
+function pushTextBlock(c: QueryContext, text: string): void {
+	ensureTurnStarted(c);
+	c.turnBlocks.push({ type: "text", text });
+	const idx = c.turnBlocks.length - 1;
+	c.currentPiStream?.push({ type: "text_start", contentIndex: idx, partial: c.turnOutput });
+	c.currentPiStream?.push({ type: "text_delta", contentIndex: idx, delta: text, partial: c.turnOutput });
+	c.currentPiStream?.push({ type: "text_end", contentIndex: idx, content: text, partial: c.turnOutput });
 }
 
 function claimCurrentPiStream(stream: AssistantMessageEventStream, label: string, c: QueryContext, options: SimpleStreamOptions | undefined): void {
@@ -1230,7 +1113,7 @@ function recordAssistantEmission(c: QueryContext): void {
 		const digest = digestMessage(output);
 		const toolCalls = output.content.filter((b) => b.type === "toolCall").map((b) => b.id);
 		const ids = c.turnAssistantIds.length ? [...c.turnAssistantIds] : [id];
-		step.emitted = { digest, index: c.recording.assistant(digest, toolCalls, undefined, output.content.length > 0), template: { ...output, content: [] }, ids };
+		step.emitted = { digest, index: c.recording.assistant(digest, toolCalls, undefined, output.content.length > 0, !visibleReply(output.content)), template: { ...output, content: [] }, ids };
 		for (const apiId of ids) {
 			const part = c.assistantSteps.get(apiId);
 			if (part) part.emitted = step.emitted;
@@ -1249,15 +1132,36 @@ function completeAssistantRecording(c: QueryContext, step: AssistantStep): void 
 	} else debug(`recording gap: emitted assistant is not fully covered by completed SDK messages (${step.emitted.ids.join(",")})`);
 }
 
+/** CC took this input into a turn: record it, and drop it from the steers that
+ * keep stdin open. Stdin still stays open until that turn's result, since its
+ * MCP calls need it. Returns whether it was still pending. */
+function incorporate(c: QueryContext, uuid: string): boolean {
+	const recorded = c.recording.acknowledge(uuid);
+	return c.pendingSteerUuids.delete(uuid) || recorded;
+}
+
 /** Recording precedes the UI guard: echoes after a tool boundary still belong
  * to the emitted step, not to whatever stream is currently attached. */
 function tapRecording(message: SDKMessage, names: Map<string, string>, c: QueryContext): void {
 	if ((message.type === "assistant" && message.parent_tool_use_id === null && message.message.model !== "<synthetic>")
-		|| (message.type === "stream_event" && message.parent_tool_use_id === null && ["content_block_start", "content_block_delta"].includes(message.event.type))) c.recording.assistantObserved();
+		|| (message.type === "stream_event" && message.parent_tool_use_id === null && ["content_block_start", "content_block_delta"].includes(message.event.type))) {
+		c.recording.assistantObserved();
+		// CC persists a turn's opening input before calling the API. CC 2.1.308 never
+		// replayed one holding its own tags (e.g. <task-notification>), so the turn's
+		// first output incorporates it.
+		// TODO: remove with QueryContext.turnOpener once an older CC set through
+		// provider.pathToClaudeCodeExecutable needn't be supported; the bundled
+		// CC 2.1.321 replays these inputs.
+		if (c.turnOpener && incorporate(c, c.turnOpener)) debug(`recording: turn opener ${c.turnOpener} was never replayed; its first output acknowledges it`);
+		c.turnOpener = undefined;
+	}
+	if (message.type === "result") c.turnOpener = c.pendingSteerUuids.values().next().value;
 	if (message.type === "user" && message.parent_tool_use_id === null && message.uuid) {
-		if ("isReplay" in message && message.isReplay === true) c.recording.acknowledge(message.uuid);
+		if ("isReplay" in message && message.isReplay === true) incorporate(c, message.uuid);
+		// A result CC wrote for a call it never dispatched (it rejected it) is not
+		// pi's result: pi's slot stays open and the next sync writes the one pi holds.
 		if (Array.isArray(message.message.content)) for (const block of message.message.content) {
-			if (block.type === "tool_result") c.recording.result(block.tool_use_id, message.uuid);
+			if (block.type === "tool_result" && c.dispatchedToolCalls.has(block.tool_use_id)) c.recording.result(block.tool_use_id, message.uuid);
 		}
 	}
 	if (message.type !== "assistant" || message.parent_tool_use_id !== null || message.message.model === "<synthetic>" || message.aborted) return;
@@ -1279,21 +1183,17 @@ function tapRecording(message: SDKMessage, names: Map<string, string>, c: QueryC
 	completeAssistantRecording(c, step);
 }
 
-function finalizeCurrentStream(c: QueryContext, stopReason?: string): void {
+function finalizeCurrentStream(c: QueryContext): void {
 	if (!c.currentPiStream || !c.turnOutput) return;
-	debug(`provider: finalizeCurrentStream called, stopReason=${stopReason}, turnOutput=${JSON.stringify({stopReason: c.turnOutput!.stopReason, error: c.turnOutput!.errorMessage})}`);
+	debug(`provider: finalizeCurrentStream called, turnOutput=${JSON.stringify({stopReason: c.turnOutput!.stopReason, error: c.turnOutput!.errorMessage})}`);
 	if (!c.turnStarted) ensureTurnStarted(c);
-	const stream = c.currentPiStream;
 	if (c.turnOutput.stopReason === "error") {
-		stream!.push({ type: "error", reason: "error", error: c.turnOutput });
+		endCurrentPiStream(c, { type: "error", reason: "error", error: c.turnOutput });
 	} else {
-		const reason = stopReason === "length" ? "length" : "stop";
+		const reason = c.turnOutput.stopReason === "length" ? "length" : "stop";
 		recordAssistantEmission(c);
-		stream!.push({ type: "done", reason, message: c.turnOutput });
+		endCurrentPiStream(c, { type: "done", reason, message: c.turnOutput });
 	}
-	markStreamComplete(stream);
-	stream!.end();
-	c.currentPiStream = null;
 }
 
 /** Maps Anthropic stream events to pi stream events (text, thinking, toolcall).
@@ -1317,7 +1217,7 @@ function processStreamEvent(
 		if (c.turnStreamMessageId && !c.turnAssistantIds.includes(c.turnStreamMessageId)) c.turnAssistantIds.push(c.turnStreamMessageId);
 		c.turnStreamOpen = true;
 		c.turnStreamBlockStart = c.turnBlocks.length;
-		if (event.message?.usage) recordUsage(c.turnOutput, event.message.usage, model);
+		if (event.message?.usage) recordUsage(c.turnOutput, event.message.usage, model, c.piSessionId);
 		return;
 	}
 
@@ -1336,12 +1236,14 @@ function processStreamEvent(
 				return;
 			}
 			c.turnToolCallIds.push(event.content_block.id);
-			c.turnBlocks.push({
+			const block = {
 				type: "toolCall", id: event.content_block.id,
 				name: piName,
 				arguments: (event.content_block.input as Record<string, unknown>) ?? {},
-				partialJson: "", index: event.index,
-			});
+				index: event.index,
+			};
+			c.turnBlocks.push(block);
+			c.turnToolArgStreams.set(block, new ToolCallArgumentsStream());
 			c.currentPiStream!.push({ type: "toolcall_start", contentIndex: c.turnBlocks.length - 1, partial: c.turnOutput });
 		} else {
 			debug("processStreamEvent: unhandled content_block_start type", event.content_block?.type);
@@ -1360,9 +1262,13 @@ function processStreamEvent(
 			block.thinking += event.delta.thinking;
 			c.currentPiStream!.push({ type: "thinking_delta", contentIndex: index, delta: event.delta.thinking, partial: c.turnOutput });
 		} else if (event.delta?.type === "input_json_delta" && block.type === "toolCall") {
-			block.partialJson += event.delta.partial_json;
-			block.arguments = parsePartialJson(block.partialJson, block.arguments);
-			c.currentPiStream!.push({ type: "toolcall_delta", contentIndex: index, delta: event.delta.partial_json, partial: c.turnOutput });
+			const delta = event.delta.partial_json ?? "";
+			const argStream = c.turnToolArgStreams.get(block);
+			if (argStream) {
+				const parsed = argStream.append(delta);
+				if (argStream.text) block.arguments = parsed;
+			}
+			c.currentPiStream!.push({ type: "toolcall_delta", contentIndex: index, delta, partial: c.turnOutput });
 		} else if (event.delta?.type === "signature_delta" && block.type === "thinking") {
 			block.thinkingSignature = (block.thinkingSignature ?? "") + event.delta.signature;
 		} else {
@@ -1382,10 +1288,24 @@ function processStreamEvent(
 			c.currentPiStream!.push({ type: "thinking_end", contentIndex: index, content: block.thinking, partial: c.turnOutput });
 		} else if (block.type === "toolCall") {
 			c.turnSawToolCall = true;
-			block.arguments = mapToolArgs(
-				block.name, parsePartialJson(block.partialJson, block.arguments),
-			);
-			delete block.partialJson;
+			const argStream = c.turnToolArgStreams.get(block);
+			c.turnToolArgStreams.delete(block);
+			// CC's finished tool_use (already in assistantSteps) carries the input it
+			// runs and records, e.g. "5" converted for an integer param. Copied so pi
+			// can change its arguments without changing the recorded step.
+			const finished = c.assistantSteps.get(c.turnStreamMessageId!)?.content
+				.find((b): b is Extract<typeof b, { type: "toolCall" }> => b.type === "toolCall" && b.id === block.id);
+			if (finished) block.arguments = { ...finished.arguments };
+			else {
+				debug(`WARNING: Claude Code's finished tool_use ${block.id} did not arrive before content_block_stop; keeping the streamed arguments`);
+				if (argStream?.text) {
+					const { arguments: parsed, argumentsError } = argStream.finish();
+					block.arguments = mapToolArgs(block.name, parsed);
+					if (argumentsError) block.argumentsError = argumentsError;
+				} else {
+					block.arguments = mapToolArgs(block.name, block.arguments);
+				}
+			}
 			c.currentPiStream!.push({ type: "toolcall_end", contentIndex: index, toolCall: block, partial: c.turnOutput });
 		}
 		return;
@@ -1393,7 +1313,7 @@ function processStreamEvent(
 
 	if (event?.type === "message_delta") {
 		c.turnOutput.stopReason = mapStopReason(event.delta?.stop_reason);
-		if (event.usage) recordUsage(c.turnOutput, event.usage, model);
+		if (event.usage) recordUsage(c.turnOutput, event.usage, model, c.piSessionId);
 		return;
 	}
 
@@ -1407,14 +1327,7 @@ function processStreamEvent(
 		// assistant message for this turn, but currentPiStream=null causes
 		// consumeQuery to skip it. The MCP handler blocks the generator until
 		// pi delivers the tool result via the next streamSimple call.
-		c.turnOutput.stopReason = "toolUse";
-		recordAssistantEmission(c);
-		const stream = c.currentPiStream;
-		stream!.push({ type: "done", reason: "toolUse", message: c.turnOutput });
-		markStreamComplete(stream);
-		stream!.end();
-		c.currentPiStream = null;
-
+		endToolUseTurn(c);
 		return;
 	}
 
@@ -1443,6 +1356,7 @@ function dropUnfinishedStreamBlocks(c: QueryContext, why: string): void {
 		// `index` is deleted at content_block_stop, so it marks a block that never closed.
 		if (c.turnBlocks[i].index === undefined) continue;
 		dropped.push(`${c.turnBlocks[i].type}${c.turnBlocks[i].id ? `[${c.turnBlocks[i].id}]` : ""}`);
+		c.turnToolArgStreams.delete(c.turnBlocks[i]);
 		c.turnBlocks.splice(i, 1);
 	}
 	if (!dropped.length) return;
@@ -1461,6 +1375,7 @@ function dropUnfinishedStreamBlocks(c: QueryContext, why: string): void {
  *  rejects a repeated start, so it would need a change there to drive this provider. */
 function dropAbandonedStreamBlocks(c: QueryContext, why: string): void {
 	const dropped = c.turnBlocks.splice(c.turnStreamBlockStart);
+	for (const block of dropped) c.turnToolArgStreams.delete(block);
 	c.turnAssistantIds = c.turnAssistantIds.filter((id) => id !== c.turnStreamMessageId);
 	debug(`dropAbandonedStreamBlocks: ${why}; dropped ${dropped.length} blocks from ${c.turnStreamMessageId} types=${dropped.map((b: any) => b.type).join(",")}`);
 	c.turnToolCallIds = [];
@@ -1502,7 +1417,7 @@ function processAssistantMessage(message: SDKMessage, model: Model<any>, customT
 			if (block.type === "text" && block.text) c.turnBlocks.push({ type: "text", text: block.text });
 			else debug("processAssistantMessage: unhandled <synthetic> block type", block.type);
 		}
-		if (assistantMsg.usage && c.turnOutput) recordUsage(c.turnOutput, assistantMsg.usage, model);
+		if (assistantMsg.usage && c.turnOutput) recordUsage(c.turnOutput, assistantMsg.usage, model, c.piSessionId);
 		return;
 	}
 	const id = assistantMsg.id;
@@ -1523,12 +1438,7 @@ function processAssistantMessage(message: SDKMessage, model: Model<any>, customT
 	debug(`processAssistantMessage fallback: ${assistantMsg.content.length} blocks, types=${assistantMsg.content.map((b: any) => b.type).join(",")}`);
 	for (const block of assistantMsg.content) {
 		if (block.type === "text" && block.text) {
-			ensureTurnStarted(c);
-			c.turnBlocks.push({ type: "text", text: block.text });
-			const idx = c.turnBlocks.length - 1;
-			c.currentPiStream?.push({ type: "text_start", contentIndex: idx, partial: c.turnOutput });
-			c.currentPiStream?.push({ type: "text_delta", contentIndex: idx, delta: block.text, partial: c.turnOutput });
-			c.currentPiStream?.push({ type: "text_end", contentIndex: idx, content: block.text, partial: c.turnOutput });
+			pushTextBlock(c, block.text);
 		} else if (block.type === "thinking") {
 			ensureTurnStarted(c);
 			c.turnBlocks.push({ type: "thinking", thinking: block.thinking ?? "", thinkingSignature: block.signature ?? "" });
@@ -1558,18 +1468,29 @@ function processAssistantMessage(message: SDKMessage, model: Model<any>, customT
 			debug("processAssistantMessage: unhandled block type", block.type);
 		}
 	}
-	if (assistantMsg.usage && c.turnOutput) recordUsage(c.turnOutput, assistantMsg.usage, model);
+	if (assistantMsg.usage && c.turnOutput) recordUsage(c.turnOutput, assistantMsg.usage, model, c.piSessionId);
 
 	// End the stream on tool_use, same as processStreamEvent's message_stop handler.
-	if (c.turnSawToolCall && c.currentPiStream && c.turnOutput) {
-		c.turnOutput.stopReason = "toolUse";
-		recordAssistantEmission(c);
-		const stream = c.currentPiStream;
-		stream.push({ type: "done", reason: "toolUse", message: c.turnOutput });
-		markStreamComplete(stream);
-		stream.end();
-		c.currentPiStream = null;
-	}
+	if (c.turnSawToolCall && c.currentPiStream && c.turnOutput) endToolUseTurn(c);
+}
+
+/** Errors of queries that ended on a tool call Claude Code rejected while pi was
+ *  running it, by pi session. That session's next provider call takes its entry. */
+const rejectedToolCalls = new Map<string | null, { toolCallId: string; error: string }>();
+
+/** Claude Code's own tool_result for a call of the current message that never
+ *  reached our MCP handler: CC rejected it (a permission rule, a hook, input
+ *  that is not JSON). Never matches an unserved tool name (pi never gets that
+ *  id) or what CC writes for a dispatched call on interrupt. */
+function toolCallRejection(message: SDKMessage, c: QueryContext): { toolCallId: string; describe: (when: string) => string } | undefined {
+	if (message.type !== "user" || message.parent_tool_use_id !== null || !Array.isArray(message.message.content)) return undefined;
+	const block = message.message.content.find((b) => b.type === "tool_result" && c.turnToolCallIds.includes(b.tool_use_id) && !c.dispatchedToolCalls.has(b.tool_use_id));
+	if (block?.type !== "tool_result") return undefined;
+	const id = block.tool_use_id;
+	const call = [...c.assistantSteps.values()].flatMap((step) => step.content).find((b) => b.type === "toolCall" && b.id === id);
+	if (call?.type !== "toolCall") throw new Error(`Claude Code answered tool call ${id}, but its assistant message never arrived`);
+	const reason = typeof block.content === "string" ? block.content : (block.content ?? []).map((b) => (b.type === "text" ? b.text : "")).join("");
+	return { toolCallId: id, describe: (when) => `Claude Code rejected pi's tool call "${call.name}" ${when}. Claude Code said: ${JSON.stringify(reason.trim())}` };
 }
 
 /** Background consumer: iterates the SDK generator, pushing events to currentPiStream.
@@ -1583,10 +1504,8 @@ async function consumeQuery(
 	model: Model<any>,
 	wasAborted: () => boolean,
 	queryCtx: QueryContext,
-	// Not read off queryCtx: a discarded query's replacement reuses its context
-	// while this loop may still be draining the old query.
-	traceQueryId?: string,
 ): Promise<{ capturedSessionId?: string; failure?: Error }> {
+	const { traceQueryId } = queryCtx;
 	let capturedSessionId: string | undefined;
 	let failure: Error | undefined;
 
@@ -1597,16 +1516,40 @@ async function consumeQuery(
 		// Code really emitted rather than ones we imagined.
 		const recordStreamPath = process.env.CLAUDE_BRIDGE_RECORD_STREAM;
 		if (recordStreamPath) appendFileSync(recordStreamPath, `${JSON.stringify(message)}\n`);
-		if (wasAborted() || abandonedQueries.has(sdkQuery)) break;
+		if (wasAborted() || queryCtx.discarded) break;
+		const rejection = toolCallRejection(message, queryCtx);
+		if (rejection) {
+			// Stop CC even if pi already returned its result: CC could retry a tool
+			// pi executed. If pi is still running it, its next provider call fails on
+			// the note. An open stream fails now; its blocks stay so queued event
+			// indices remain valid.
+			const running = !queryCtx.currentPiStream;
+			const beforePi = queryCtx.turnBlocks.some((b: any) => b.id === rejection.toolCallId);
+			debug(`consumeQuery: Claude Code rejected tool call [${rejection.toolCallId}] ${running ? "while pi runs it" : beforePi ? "before pi got it" : "after pi ran it"}, ending the query`);
+			const error = rejection.describe(running ? "after pi had started running it" : beforePi ? "before pi started running it" : "after pi ran it");
+			if (running) rejectedToolCalls.set(queryCtx.piSessionId, { toolCallId: rejection.toolCallId, error });
+			// Commit before another call can sync, and prevent the SDK finalizer from
+			// committing again with the old state identity. Stop the child before pi
+			// sees the error so CC cannot send another request during teardown.
+			queryCtx.commitRecording?.(true);
+			queryCtx.discarded = true;
+			activeQueryContexts.delete(queryCtx);
+			queryCtx.stopProcess?.();
+			traceEvent("query-end", { queryId: traceQueryId, outcome: "error", error });
+			if (queryCtx.currentPiStream && queryCtx.turnOutput) {
+				queryCtx.turnOutput.stopReason = "error";
+				queryCtx.turnOutput.errorMessage ??= error;
+				endCurrentPiStream(queryCtx, { type: "error", reason: "error", error: queryCtx.turnOutput });
+			}
+			break;
+		}
 		tapRecording(message, customToolNameToPi, queryCtx);
 		await reportHeldRateLimit(queryCtx, model);
-		if (wasAborted() || abandonedQueries.has(sdkQuery)) break;
+		if (wasAborted() || queryCtx.discarded) break;
 		// Everything below the currentPiStream guard is content, which there is
 		// nowhere to put once a turn has ended on a tool call. Handle lifecycle
 		// messages before that gate:
 		//
-		// - replay acknowledgements: clear a queued steer even after its pi turn
-		//   stream has ended.
 		// - stdin: nothing else closes the CLI's stdin now that the prompt is a
 		//   streamed generator (isSingleUserTurn=false), so missing this hangs the query.
 		// - the failure a `result` carries: it is the only record that the turn
@@ -1615,11 +1558,6 @@ async function consumeQuery(
 		//   open; once ended, turnOutput is the message pi already recorded.
 		// - rate-limit events: notifications to the user, which are most likely to
 		//   fire during exactly the long tool-using turns the guard was skipping.
-		if (message.type === "user" && message.parent_tool_use_id === null && "isReplay" in message && message.isReplay === true) {
-			// For fresh steer UUIDs, replay marks incorporation into the turn, not
-			// completion. Its MCP calls still need stdin until the following result.
-			queryCtx.pendingSteerUuids.delete(message.uuid);
-		}
 		if (message.type === "stream_event" && (message as any).event?.type === "message_start") {
 			const started = (message as any).event.message;
 			traceEvent("api-message", { queryId: traceQueryId, apiMessageId: started?.id ?? null, model: started?.model ?? null, usage: started?.usage ?? null });
@@ -1639,6 +1577,9 @@ async function consumeQuery(
 				if (queryCtx.rateLimitRejection) {
 					resultError = describeRateLimitFailure(queryCtx.rateLimitRejection, resultError);
 					queryCtx.rateLimitRejection = null;
+				} else if (resultError.includes("out of extra usage") && !extraUsageByChoice(model, longContextSettings)) {
+					// Extra Usage off or empty, and no plan window was rejected first.
+					resultError += ` (${THIRD_PARTY_SUSPECT})`;
 				}
 				debug(`consumeQuery: error result, subtype=${message.subtype}, error=${resultError}`);
 				if (queryCtx.turnOutput && queryCtx.currentPiStream) {
@@ -1653,37 +1594,38 @@ async function consumeQuery(
 			}
 		}
 		if (message.type === "rate_limit_event") {
-			const info = (message as any).rate_limit_info;
+			const info = message.rate_limit_info;
 			debug("consumeQuery: rate_limit_event", JSON.stringify(info).slice(0, 300));
 			if (info) queryCtx.heldRateLimit = info;
 			await reportHeldRateLimit(queryCtx, model);
-			if (wasAborted() || abandonedQueries.has(sdkQuery)) break;
+			if (wasAborted() || queryCtx.discarded) break;
+			// CC sets isUsingOverage only when a rejected plan window is served from Extra
+			// Usage; overageInUse alone means the request was billed there anyway.
+			if (info?.overageInUse === true && info.status !== "rejected" && info.isUsingOverage !== true
+				&& !extraUsageByChoice(model, longContextSettings) && !warnedUnplannedOverage) {
+				warnedUnplannedOverage = true;
+				piUI?.notify(`Claude Code request billed to Extra Usage: ${THIRD_PARTY_SUSPECT}, or this model needs usage credits on your plan`, "warning");
+			}
 			if (info?.status === "rejected") {
 				// Held so the failure Claude Code sends next can be named as a rate limit.
 				queryCtx.rateLimitRejection = info;
-				// The "rate limit reached" notice below supersedes warnings; re-arm so the next
-				// window's warnings fire even if it opens straight into allowed_warning.
-				queryCtx.lastRateLimitWarnStep = null;
-				queryCtx.lastRateLimitWarnThreshold = undefined;
+				const resetsAt = info.resetsAt ? formatResetsAt(info.resetsAt) : undefined;
 				// isUsingOverage: the plan limit is hit but Extra Usage is serving (and billing) requests.
 				piUI?.notify(info.isUsingOverage
-					? `Claude subscription rate limit reached (${info.rateLimitType ?? "unknown"}) — requests are now billed to Extra Usage until ${formatResetsAt(info.resetsAt).replace(/^at /, "")}`
-					: `Claude subscription rate limit reached (${info.rateLimitType ?? "unknown"}) — resets ${formatResetsAt(info.resetsAt)}`, "warning");
-			} else if (info?.status === "allowed") {
-				// Back under the threshold (window reset) — re-arm the warning dedupe.
-				queryCtx.lastRateLimitWarnStep = null;
-				queryCtx.lastRateLimitWarnThreshold = undefined;
+					? `Claude subscription rate limit reached (${info.rateLimitType ?? "unknown"}) — requests are now billed to Extra Usage${resetsAt ? ` until ${resetsAt.replace(/^at /, "")}` : ""}`
+					: `Claude subscription rate limit reached (${info.rateLimitType ?? "unknown"}) — resets ${resetsAt ?? "at an unknown time"}`, "warning");
 			} else if (info?.status === "allowed_warning") {
-				// utilization is a fraction (0..1); allowed_warning fires once it crosses surpassedThreshold.
+				const { rateLimitType, resetsAt, surpassedThreshold: threshold } = info;
+				const previous = rateLimitWarnings.get(rateLimitType);
 				const percent = Math.round((info.utilization ?? 0) * 100);
-				// The SDK emits one event per request, so only re-notify when the level
-				// rises past a new 5% step or the threshold changes.
 				const step = Math.floor(percent / 5);
-				const rose = queryCtx.lastRateLimitWarnStep === null || step > queryCtx.lastRateLimitWarnStep;
-				if (rose || info.surpassedThreshold !== queryCtx.lastRateLimitWarnThreshold) {
-					queryCtx.lastRateLimitWarnStep = step;
-					queryCtx.lastRateLimitWarnThreshold = info.surpassedThreshold;
-					piUI?.notify(`Claude rate limit warning: ${percent}% used (${info.rateLimitType ?? ""})`, "warning");
+				// A warning can omit its reset time; keep the last known time for that limit.
+				const rolledOver = resetsAt !== undefined && previous?.resetsAt !== undefined && resetsAt !== previous.resetsAt;
+				if (!previous || rolledOver || step > previous.step || threshold !== previous.threshold) {
+					rateLimitWarnings.set(rateLimitType, { resetsAt: resetsAt ?? previous?.resetsAt, step, threshold });
+					piUI?.notify(`Claude rate limit warning: ${percent}% used (${rateLimitType ?? ""})`, "warning");
+				} else {
+					previous.resetsAt ??= resetsAt;
 				}
 			}
 			continue;
@@ -1704,17 +1646,11 @@ async function consumeQuery(
 				if (!queryCtx.assistantSteps.get(message.message.id)?.emitted) processAssistantMessage(message, model, customToolNameToPi, queryCtx);
 				break;
 			case "result": {
-					// The failure itself was recorded above the guard, along with the served
-					// context window. What is left here is the success path: push the result
-					// text when no assistant message already delivered it.
-					if (resultError === undefined && !queryCtx.turnSawStreamEvent && !queryCtx.turnStarted && message.subtype === "success") {
-					ensureTurnStarted(queryCtx);
-					const text = message.result || "";
-					queryCtx.turnBlocks.push({ type: "text", text });
-					const idx = queryCtx.turnBlocks.length - 1;
-					queryCtx.currentPiStream?.push({ type: "text_start", contentIndex: idx, partial: queryCtx.turnOutput });
-					queryCtx.currentPiStream?.push({ type: "text_delta", contentIndex: idx, delta: text, partial: queryCtx.turnOutput });
-					queryCtx.currentPiStream?.push({ type: "text_end", contentIndex: idx, content: text, partial: queryCtx.turnOutput });
+				// The failure itself was recorded above the guard, along with the served
+				// context window. What is left here is the success path: push the result
+				// text when no assistant message already delivered it.
+				if (resultError === undefined && !queryCtx.turnSawStreamEvent && !queryCtx.turnStarted && message.subtype === "success") {
+					pushTextBlock(queryCtx, message.result || "");
 				}
 				break;
 			}
@@ -1794,7 +1730,7 @@ async function deliverToolResults(
 		if (id && c.pendingToolCalls.has(id)) {
 			const pending = c.pendingToolCalls.get(id)!;
 			c.pendingToolCalls.delete(id);
-			debug(`provider: resolving ${pending.toolName} [${id}]${result.isError ? " (error)" : ""}`, JSON.stringify(result.content).slice(0, 200));
+			if (DEBUG) debug(`provider: resolving ${pending.toolName} [${id}]${result.isError ? " (error)" : ""}`, JSON.stringify(result.content).slice(0, 200));
 			pending.resolve(result);
 		} else if (id) {
 			c.pendingResults.set(id, result);
@@ -1820,12 +1756,6 @@ function drainForAbort(c: QueryContext, promptStream: PromptStream): void {
 	promptStream.fail(new Error("Operation aborted"));
 	c.releasePendingToolCalls("Operation aborted");
 }
-
-/** Queries pi's history moved out from under. Their completion must not touch
- *  `sharedSession` or the pi stream: the query that took over the turn has
- *  already rebuilt both from the new history, and this one's session id names the
- *  conversation pi just discarded. */
-const abandonedQueries = new WeakSet<object>();
 
 /** The prompt a continuation query is opened with: the pi turn goes on, but its
  *  last message is a tool result rather than a prompt, and query() cannot resume
@@ -1864,26 +1794,18 @@ function discardRewrittenQuery(c: QueryContext): void {
 
 function dropParkedQuery(c: QueryContext): void {
 	c.discarded = true;
-	const discarded = c.activeQuery as { interrupt?: () => Promise<unknown>; close?: () => void } | null;
-	if (discarded) abandonedQueries.add(discarded);
 	c.activeQuery = null;
 	activeQueryContexts.delete(c);
 	c.turnToolCallIds = [];
 	c.promptStream?.fail(new Error("conversation rewritten"));
 	c.promptStream = null;
 	c.releasePendingToolCalls("Context changed; this query was discarded.");
-	if (c.stopProcess) c.stopProcess();
-	else {
-		void discarded?.interrupt?.().catch(() => {});
-		try { discarded?.close?.(); } catch {}
-	}
+	// Null when no query is running (a context discarded before launch).
+	c.stopProcess?.();
 	if (c.currentPiStream && c.turnOutput) {
 		c.turnOutput.stopReason = "error";
 		c.turnOutput.errorMessage = "Conversation replaced";
-		c.currentPiStream.push({ type: "error", reason: "error", error: c.turnOutput });
-		markStreamComplete(c.currentPiStream);
-		c.currentPiStream.end();
-		c.currentPiStream = null;
+		endCurrentPiStream(c, { type: "error", reason: "error", error: c.turnOutput });
 	}
 	if (c.piSessionId) historyRewrittenBySession.delete(c.piSessionId);
 	debug("provider: discarded parked query; its recorded prefix remains available for a fork");
@@ -1892,34 +1814,30 @@ function dropParkedQuery(c: QueryContext): void {
 /** Provider entry point. Pi calls this for each new prompt and each tool result.
  *  Two cases: tool result delivery (active query) or fresh query. */
 function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: SimpleStreamOptions): AssistantMessageEventStream {
-	showStartupNoticeOnce();
 	// pi hands providers a transcript (prompt/tools folded into system messages) — fold it
-	// back out to the prompt/tools fields every syncSharedSession call and
-	// prompt-capture lookup below assumes (issue #106).
+	// back out to the prompt/tools fields every syncSharedSession call below assumes (issue #106).
 	const traceCallId = traceId("call");
 	const sourceContext = context;
 	context = toBridgeContext(context);
 	traceInput(traceCallId, sourceContext, context, model, options);
 
 	// Pi's compaction, branch-summary and bug-report calls use cacheRetention:"none"
-	// in completeSummarization. Their prompts bypass the capture boundaries, so route
-	// them to an isolated persistSession:false CC process without session sync.
+	// in completeSummarization. Their prompts are one-off, so route them to an isolated
+	// persistSession:false CC process without session sync.
 	if (options?.cacheRetention === "none") {
 		debug(`provider: one-off summarizer call (cacheRetention none) routed to isolated summary, msgs=${context.messages.length}`);
 		traceEvent("route", { callId: traceCallId, route: "isolated-summary" });
 		return isolatedStreamFn(model, context, options, traceCallId);
 	}
 
+	if (options?.sessionId) noticeDroppedTurn(options.sessionId, context.messages);
+
 	const stream = createAssistantMessageEventStream();
 	// Report a failure before any query exists on the stream, as pi-ai's provider
 	// contract expects, rather than as a synchronous exception.
 	const failBeforeQuery = (err: unknown) => {
 		const output = newAssistantOutput(model, "", "error", errorMessage(err));
-		queueMicrotask(() => {
-			stream.push({ type: "error", reason: "error", error: output });
-			markStreamComplete(stream);
-			stream.end();
-		});
+		queueMicrotask(() => endStream(stream, { type: "error", reason: "error", error: output }));
 		traceEvent("route", { callId: traceCallId, route: "failed-before-query", error: errorMessage(err) });
 		return stream;
 	};
@@ -1927,6 +1845,16 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 	// DEBUG: trace followUp message triggering
 	const lastMsgRole = context.messages[context.messages.length - 1]?.role;
 	debug(`provider: streamClaudeAgentSdk called, activeContexts=${activeQueryContexts.size}, lastMsgRole=${lastMsgRole}`);
+
+	// The result of a call Claude Code rejected while pi ran it ends the turn with
+	// that error. Taken on every call, so it never outlives this one, and checked
+	// before routing: the ending query can still look parked on the call. An aborted
+	// run fails the same way, since the rejection is what ended the query.
+	const rejected = rejectedToolCalls.get(options?.sessionId ?? null);
+	rejectedToolCalls.delete(options?.sessionId ?? null);
+	if (rejected && extractAllToolResults(context).some((r) => r.toolCallId === rejected.toolCallId)) {
+		return failBeforeQuery(new Error(rejected.error));
+	}
 
 	let activeQuery = activeQueryContexts.size > 0;
 	const allResults = activeQueryContexts.size > 0 ? extractAllToolResults(context) : [];
@@ -1939,13 +1867,22 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 	// AgentSession, sharing this process) must not discard the parent's parked
 	// query, and vice versa. Extensions can also edit the selected history without
 	// a rewrite event; compare the live prefix before feeding this query a result.
-	let rewrittenUnderQuery: boolean;
+	let divergence: ReturnType<LiveRecording["divergence"]>;
 	try {
-		rewrittenUnderQuery = Boolean(resultCtx && (resultCtx.historyStale
-			|| !resultCtx.recording.continues(nonSystemMessages(context.messages))));
-	} catch (error) { return failBeforeQuery(error); }
+		divergence = resultCtx && !resultCtx.historyStale ? resultCtx.recording.divergence(nonSystemMessages(context.messages)) : undefined;
+	} catch (error) {
+		// A history that can't be checked can't continue the query either.
+		traceEvent("route", { callId: traceCallId, route: "discard-rewritten", queryId: resultCtx!.traceQueryId, reason: "digest-error" });
+		try { discardRewrittenQuery(resultCtx!); }
+		catch (discardError) { return failBeforeQuery(discardError); }
+		return failBeforeQuery(error);
+	}
+	const rewrittenUnderQuery = Boolean(resultCtx && (resultCtx.historyStale || divergence !== undefined));
 	if (resultCtx && rewrittenUnderQuery) {
-		traceEvent("route", { callId: traceCallId, route: "discard-rewritten", queryId: resultCtx.traceQueryId });
+		traceEvent("route", {
+			callId: traceCallId, route: "discard-rewritten", queryId: resultCtx.traceQueryId,
+			reason: resultCtx.historyStale ? "rewrite-event" : "history-diverged", divergence,
+		});
 		try { discardRewrittenQuery(resultCtx); }
 		catch (error) { return failBeforeQuery(error); }
 		resultCtx = undefined;
@@ -1962,15 +1899,13 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 	// Pi appends tool results to context and calls back. Extract this turn's results
 	// (everything after the last assistant message) and match against waiting MCP
 	// handlers. Results that arrive before their handler get queued in pendingResults.
+	// The parked query keeps the system prompt it started with: a mid-run prompt change
+	// (a setActiveTools re-render, now that pi's tools and rules are forwarded) reaches
+	// CC only at the next fresh query, which full-imports.
 	if (resultCtx) {
 		claimCurrentPiStream(stream, "tool-result", resultCtx, options);
 		resultCtx.resetTurnState(model);
 		resultCtx.bindRunSignal?.(options?.signal, stream);
-		// A rewrite that armed the mark after this query parked gets copied here,
-		// though markRebuildForSession usually reaches it directly.
-		if (!resultCtx.historyStale && resultCtx.piSessionId && historyRewrittenBySession.has(resultCtx.piSessionId)) {
-			resultCtx.historyStale = true;
-		}
 		// User messages (steer/followUp) pi injected into context during the
 		// active query: a steer sent while a tool was executing, drained by pi at
 		// the turn boundary and appended alongside the tool result.
@@ -2001,15 +1936,9 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		traceEvent("route", { callId: traceCallId, route: "orphan-after-abort" });
 		// No query owns this result, so there is no context to reset: resetTurnState
 		// on a live parent's context would replace its turnOutput mid-stream,
-		// stranding the blocks it had already emitted. A throwaway context just
-		// supplies the empty message this turn ends with.
-		const c = new QueryContext();
-		c.resetTurnState(model);
-		queueMicrotask(() => {
-			stream.push({ type: "done", reason: "stop", message: c.turnOutput });
-			markStreamComplete(stream);
-			stream.end();
-		});
+		// stranding the blocks it had already emitted.
+		const message = newAssistantOutput(model, "", "stop");
+		queueMicrotask(() => endStream(stream, { type: "done", reason: "stop", message }));
 		return stream;
 	}
 
@@ -2029,54 +1958,27 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 	const queryCtx = new QueryContext();
 	debug(`provider: fresh query setup, isReentrant=${isReentrant}, activeContexts=${activeQueryContexts.size}`);
 
-	// Resolved first: an unaccountable system prompt fails this query before anything
-	// is claimed or reset, leaving no half-built query behind — in particular no stream
-	// claimed on the shared context that nobody will ever end.
-	const { mcpTools, customToolNameToSdk, customToolNameToPi } = resolveMcpTools(context, askClaudeToolName);
-	// Build from what Pi loaded for this run, so `--no-context-files` and
-	// `--no-skills` reach Claude Code by leaving nothing to forward. A sub-agent's
-	// custom override embeds its parent's assembled Pi prompt; recursive projection
-	// replaces that exact inherited prompt with its already-safe portable parts.
-	// Derive the key from the transcript replay (toBridgeContext), NOT from the
-	// recorded keys: under a forced prompt the transcript head is projected via
-	// transformContext after turn_start, so ctx.getSystemPrompt() is not the head.
-	const systemPromptMode = resolveSystemPromptMode(providerSettings);
-	let promptCapture: PromptCapture | undefined;
-	let projectedPrompt: string | undefined;
+	// Tools and trace readiness are resolved before anything is claimed or reset, so a
+	// failure here leaves no half-built query behind -- in particular no stream claimed on
+	// the shared context that nobody will ever end.
+	const { mcpTools, customToolNameToSdk, customToolNameToPi } = resolveMcpTools(context);
+	// pi's own prompt, whole: toBridgeContext joined pi's sections via pi-ai. No
+	// capture lookup -- the prompt is forwarded as-is, as the preset's append by
+	// default or as a plain string when provider.systemPromptPreset is off.
 	try {
 		traceAssertReady();
-		promptCapture = promptCaptures.resolveOrDerive(context.systemPrompt, {
-			sessionLoadedBridge: sessionLoadedBridge(options?.sessionId),
-		});
-		projectedPrompt = promptCapture && systemPromptMode !== false
-			? projectPromptCapture(promptCapture, {
-				// codemode "only" leaves `read` callable solely from codemode scripts.
-				skillReadTool: providerSkillReadTool(mcpTools.map((tool) => tool.name)),
-			})
-			: undefined;
 	} catch (err) {
-		// resolveOrDerive and projectPromptCapture throw to stop a turn that would lose
-		// its instructions or leak pi's harness text. Report it on the stream, as pi-ai's
-		// provider contract expects, so any caller — not only pi's agent loop, which
-		// catches a throw — sees a failed turn rather than a synchronous exception.
-		diagDump("prompt_capture_unresolved", {
-			promptChars: context.systemPrompt?.length ?? 0,
-			knownKeys: promptCaptures.size,
-			reentrantUserQuery: isReentrantUserQuery,
-			error: errorMessage(err),
-		});
 		return failBeforeQuery(err);
 	}
-	// Checked before anything is claimed, like the prompt capture above: a missing cwd
-	// makes the SDK's spawn fail with a misleading "binary failed to launch" error.
+	// Fork: checked before anything is claimed. A missing cwd makes the SDK's spawn fail
+	// with a misleading "binary failed to launch" error (pi-web removes a sub-agent's
+	// isolation worktree, then resumes the session there).
 	const cwdProblem = sessionCwdProblem(sessionCwdFor(options?.sessionId));
 	if (cwdProblem) {
 		diagDump("session_cwd_missing", { cwd: sessionCwdFor(options?.sessionId), piSessionId: options?.sessionId ?? null });
 		return failBeforeQuery(new Error(cwdProblem));
 	}
-	if (systemPromptMode === "replace" && !projectedPrompt) {
-		debug("provider: replace mode with nothing projected, sending an empty system prompt");
-	}
+	const systemPromptText = context.systemPrompt;
 
 	queryCtx.piSessionId = options?.sessionId ?? null;
 	queryCtx.resetTurnState(model);
@@ -2099,29 +2001,29 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		// Read before the consume below: with no query parked (an overflow retried
 		// after compaction), the session's mark is the only sign of the rewrite.
 		const historyRewritten = rewrittenUnderQuery || (piSessionId !== null && historyRewrittenBySession.has(piSessionId));
-		const syncResult = syncSharedSession(context.messages, cwd, customToolNameToSdk, cliModel, piSessionId, traceCallId);
+		const promptDigest = createHash("sha256").update(JSON.stringify([providerSettings.systemPromptPreset ?? null, systemPromptText ?? ""])).digest("hex");
+		const promptBlocks = extractUserPromptBlocks(context.messages);
+		let promptText = extractUserPrompt(context.messages) ?? "";
+		if (!promptText && !promptBlocks && (historyRewritten || unparkedToolResult)) {
+			promptText = historyRewritten ? CONTINUE_AFTER_REWRITE_PROMPT : CONTINUE_AFTER_RESUME_PROMPT;
+			debug(`provider: ${historyRewritten ? "continuing the turn after a rewritten history" : "resuming the turn at a tool result with no parked query"}, ${context.messages.length} msgs`);
+		}
+
+		const claudeExecutable = providerSettings.pathToClaudeCodeExecutable;
+		const executable = claudeExecutable || bundledClaudeExecutable();
+		// After a user or tool-result record, opening on stdin makes CC insert a
+		// synthetic "No response requested." assistant reply. Write the prompt into
+		// the transcript instead and let the bundled CC resume it (#274). An
+		// alternate binary keeps the stdin path; it may not support this contract.
+		const prompt = promptBlocks ?? promptText;
+		const inlinePrompt = !claudeExecutable && prompt && canResumeInline(prompt) ? prompt : undefined;
+		const syncResult = syncSharedSession(context.messages, cwd, customToolNameToSdk, cliModel, piSessionId, traceCallId, promptDigest, inlinePrompt);
 		if (syncResult.created) createdBeforeLaunch = { id: syncResult.targetSessionId, cwd };
 		// This query starts from the history pi has now: consume this session's
 		// armed rewrite — a sibling pi session's stays armed for its own queries.
 		if (piSessionId) historyRewrittenBySession.delete(piSessionId);
-		const { sessionId: resumeSessionId } = syncResult;
+		const { sessionId: resumeSessionId, inlinePromptUuid } = syncResult;
 		const recording = queryCtx.recording = new LiveRecording(syncResult.recorded, nonSystemMessages(context.messages));
-		const promptBlocks = extractUserPromptBlocks(context.messages);
-		let promptText = extractUserPrompt(context.messages) ?? "";
-
-		// A turn continuing past a rewrite ends at its tool result, not at a
-		// prompt, so say what happened rather than falling into the empty-prompt
-		// recovery below — that one is for a shape we do not expect, and this is one
-		// we do. The rebuilt session already ends with the tool result, placed after
-		// the tool call it answers.
-		if (historyRewritten && !promptText && !promptBlocks) {
-			promptText = CONTINUE_AFTER_REWRITE_PROMPT;
-			debug(`provider: continuing the turn after a rewritten history, ${context.messages.length} msgs rebuilt`);
-		}
-		if (unparkedToolResult && !promptText && !promptBlocks) {
-			promptText = CONTINUE_AFTER_RESUME_PROMPT;
-			debug(`provider: resuming the turn at a tool result with no parked query, ${context.messages.length} msgs`);
-		}
 
 		// Guard: empty prompt means the last context message isn't a user message.
 		// This should never happen with per-query state — dump diagnostics if it does.
@@ -2145,15 +2047,20 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		// first result — consumeQuery ends the stream explicitly instead, or the
 		// query would never terminate.
 		const promptStream = makePromptStream();
-		const promptUuid = randomUUID();
+		const stdinPromptUuid = randomUUID();
+		const promptUuid = inlinePromptUuid ?? stdinPromptUuid;
 		// A durable tool-result continuation has no user slot. Its synthetic
 		// instruction belongs to the following assistant's boundary, not the
 		// imported prior result: cuts before that assistant stop before the prompt.
 		// Like a steer, the prompt is recorded only on CC's replay acknowledgement
-		// (tapRecording): a stdin write does not prove CC persisted its record.
+		// or, when CC never replays it, on the query's first output (tapRecording):
+		// a stdin write does not prove CC persisted its record.
 		recording.users(context.messages, turnStart(context.messages), promptUuid, false, false);
-		void promptStream.push({ ...userMessage(promptBlocks ?? [{ type: "text", text: promptText }]), uuid: promptUuid })
-			.catch((error) => debug(`provider: initial prompt push rejected:`, error));
+		queryCtx.turnOpener = promptUuid;
+		if (!inlinePromptUuid) {
+			void promptStream.push({ ...userMessage(promptBlocks ?? [{ type: "text", text: promptText }]), uuid: stdinPromptUuid })
+				.catch((error) => debug(`provider: initial prompt push rejected:`, error));
+		}
 		queryCtx.promptStream = promptStream;
 		const mcpServers = buildMcpServers(mcpTools, queryCtx);
 
@@ -2162,12 +2069,23 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		// token overhead. --strict-mcp-config tells the binary to use ONLY mcpServers passed
 		// programmatically and ignore filesystem MCP entries.
 		const strictMcpConfigEnabled = providerSettings.strictMcpConfig !== false;
-		const claudeExecutable = providerSettings.pathToClaudeCodeExecutable;
 
 		const effort = effortForReasoning(model, options?.reasoning);
+		const thinking = thinkingForReasoning(model, options?.reasoning);
 
-		const extraArgs: Record<string, string | null> = { model: cliModel, "replay-user-messages": null };
-		if (strictMcpConfigEnabled) extraArgs["strict-mcp-config"] = null;
+		const extraArgs: Record<string, string | null> = { "replay-user-messages": null };
+		// An inline resume starts during CC's startup, and can reach the API before CC
+		// reads the SDK's initialize, which registers pi's tools (#306). This flag makes
+		// CC read initialize first. The SDK only adds it itself when neither a custom
+		// spawn nor an executable is set, and we set both.
+		// This works because initialize already lists pi's tools: the SDK asks our MCP
+		// server for them and waits up to 250ms. Our tools/list handler answers
+		// synchronously, so it always makes it. If the handler ever becomes async, or
+		// CLAUDE_AGENT_SDK_DISABLE_MCP_MANIFESTS=1 is set in pi's environment, CC fetches
+		// the tools later and an inline resume can again start without them. Declaring
+		// the server up front fixed that in a probe on CC 2.1.321:
+		// --mcp-config '{"mcpServers":{"custom-tools":{"type":"sdk","name":"custom-tools"}}}'
+		if (inlinePromptUuid) extraArgs["await-initialize"] = null;
 		// Opus 4.7 defaults thinking.display to "omitted" (empty thinking text in stream).
 		// Force summarized so thinking_delta events arrive. See anthropics/claude-agent-sdk-python#830.
 		if (effort) extraArgs["thinking-display"] = "summarized";
@@ -2182,11 +2100,18 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		// also autocompact would double-flush the prompt cache and races pi's
 		// threshold with CC's, including CC's anti-thrashing guard (issue #8).
 		// Manual /compact in CC still works (we never invoke it).
+		const baseEnv = ccChildEnv({
+			...options?.env,
+			CLAUDE_CODE_RESUME_INTERRUPTED_TURN: inlinePromptUuid ? "1" : "",
+			CLAUDE_CODE_RESUME_PROMPT: "",
+		});
+		// CC_CHILD_ENV ages every interrupted turn out (MAX_AGE_MS=1, #145); lift it
+		// only for queries we explicitly want Claude Code to resume (#274).
 		const childEnv = traceQueryStart(traceQueryId, {
 			kind: "provider", callId: traceCallId, piSessionId, reentrant: isReentrant, resume: resumeSessionId ?? null,
 			model: cliModel, effort: effort ?? null, servedToolNames: Object.fromEntries(customToolNameToSdk), mcpTools: mcpTools.map((t) => t.name),
-			signal: traceSignalId(options?.signal), digests: { systemPromptAppend: projectedPrompt },
-		}, ccChildEnv(options?.env));
+			signal: traceSignalId(options?.signal), digests: { systemPrompt: systemPromptText }, systemPromptPreset: providerSettings.systemPromptPreset ?? null,
+		}, inlinePromptUuid ? { ...baseEnv, CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS: "0" } : baseEnv);
 		const cliDebug = makeCliDebugOptions("provider");
 		const childProcess = new QueryProcess(cliDebug.stderr);
 		const queryOptions: NonNullable<Parameters<typeof query>[0]["options"]> = {
@@ -2208,22 +2133,28 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 			// hit on every transition. Cost here is nil: the setting also strips
 			// CC's git-workflow guidance from its Bash tool prompt, but the provider
 			// path runs CC with `tools: []`, so those definitions never ship.
-			// AskClaude keeps CC's native tools and its guidance — unaffected.
 			settings: {
 				...claudeCodeSettings(providerSettings),
 				claudeMdExcludes: CLAUDE_MD_EXCLUDES,
 				includeGitInstructions: false,
+				// A user's output style is persona text written for standalone Claude Code; pi owns the persona here.
+				outputStyle: "default",
 			},
-			systemPrompt: buildSystemPrompt(systemPromptMode, projectedPrompt),
+			systemPrompt: providerSettings.systemPromptPreset
+				? { type: "preset", preset: providerSettings.systemPromptPreset, append: systemPromptText ?? undefined }
+				: systemPromptText ?? undefined,
+			model: cliModel,
+			strictMcpConfig: strictMcpConfigEnabled,
 			extraArgs,
 			...(effort ? { effort } : {}),
+			...(thinking ? { thinking } : {}),
 			...(mcpServers ? { mcpServers } : {}),
 			...(resumeSessionId ? { resume: resumeSessionId } : {}),
 			...(syncResult.forkAt ? { forkSession: true, resumeSessionAt: syncResult.forkAt } : {}),
 			// --session-id names a fresh launch or a fork's target; a prewritten
 			// import resumes its own id, and CC rejects --session-id beside it.
 			...(syncResult.created && (!resumeSessionId || syncResult.forkAt) ? { sessionId: syncResult.targetSessionId } : {}),
-			...(claudeExecutable ? { pathToClaudeCodeExecutable: claudeExecutable } : {}),
+			...(executable ? { pathToClaudeCodeExecutable: executable } : {}),
 			...cliDebug,
 			spawnClaudeCodeProcess: childProcess.spawn,
 		};
@@ -2231,21 +2162,24 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		debug("provider: fresh query",
 			`model=${cliModel} msgs=${context.messages.length} tools=${mcpTools.length}`,
 			`resume=${resumeSessionId?.slice(0, 8) ?? "none"} effort=${effort ?? "default"}`,
-			`ctxFiles=${promptCapture?.contextFiles.length ?? 0} strictMcp=${strictMcpConfigEnabled}`,
-			`sysPromptMode=${systemPromptMode} sysPromptChars=${projectedPrompt?.length ?? 0}`,
+			`promptChars=${systemPromptText?.length ?? 0} strictMcp=${strictMcpConfigEnabled} ${sessionTag(queryCtx.piSessionId)}`,
 			`prompt=${promptText.slice(0, 60)}${promptBlocks ? " [+images]" : ""}`);
 
 		// 3. Start SDK query and claim it for this context
 		let wasAborted = false;
 		const stopWriting = () => { sessionWriters.set(syncResult.targetSessionId, childProcess.exited); };
+		// Only while the slot is still ours: a later query may already have claimed it.
+		const releaseWriter = () => {
+			if (sessionWriters.get(syncResult.targetSessionId) === childProcess.exited) sessionWriters.delete(syncResult.targetSessionId);
+		};
 		let sdkQuery: ReturnType<typeof query>;
 		try { sdkQuery = queryImpl({ prompt: promptStream.stream, options: queryOptions }); }
 		catch (error) {
 			stopWriting();
 			childProcess.terminate();
 			await childProcess.exited;
-			if (syncResult.created) deleteSession(syncResult.targetSessionId, cwd, process.env.CLAUDE_CONFIG_DIR);
-			if (sessionWriters.get(syncResult.targetSessionId) === childProcess.exited) sessionWriters.delete(syncResult.targetSessionId);
+			releaseWriter();
+			// The outer catch deletes the session this sync created (createdBeforeLaunch).
 			throw error;
 		}
 		createdBeforeLaunch = undefined;
@@ -2257,8 +2191,10 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		// authoritative at once; the file is saved after exit (persistRecording).
 		const commitRecording = (dirty: boolean) => {
 			stopWriting();
-			if (!syncResult.writable || sessionStateFor(piSessionId) !== expectedState || (syncResult.created && !recording.hasProgress)) return;
-			const state: SessionState = { ...copyRecording(recording.recorded), ccSessionId: syncResult.targetSessionId, cwd, model: cliModel,
+			// Costs the next turn a prefix-write; diag/audit-cache.mjs fails on it.
+			if (!dirty && (recording.hasGaps || (syncResult.created && !recording.hasProgress))) debug(`recording: clean end left messages unrecorded ${sessionTag(piSessionId)}`);
+			if (piSessionId == null || sessionStateFor(piSessionId) !== expectedState || (syncResult.created && !recording.hasProgress)) return;
+			const state: SessionState = { ...copyRecording(recording.recorded), ccSessionId: syncResult.targetSessionId, cwd, model: cliModel, promptDigest,
 				dirtyTail: dirty || queryCtx.historyStale || recording.hasGaps };
 			setSessionStateFor(piSessionId, state);
 			expectedState = unsaved = state;
@@ -2273,11 +2209,10 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 			await childProcess.exited;
 			const state = unsaved;
 			unsaved = null;
-			if (state && sharedSessions.get(sessionKey(piSessionId)) === state) saveSessionState(piSessionId!, state);
+			if (state && sharedSessions.get(piSessionId!) === state) saveSessionState(piSessionId!, state);
 		};
 		queryCtx.commitRecording = commitRecording;
 		queryCtx.activeQuery = sdkQuery;
-		activeQueryContexts.add(queryCtx);
 
 		// 4. Capture context for abort handling
 		const abortCtx = queryCtx;
@@ -2292,7 +2227,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		};
 		queryCtx.stopProcess = requestAbort;
 		const onAbort = () => {
-			if (wasAborted) return;
+			if (wasAborted || queryCtx.discarded) return;
 			wasAborted = true;
 			// The final snapshot for an aborted query; a failed commit still tears it
 			// down, then surfaces.
@@ -2336,26 +2271,22 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 			if (queryCtx.turnOutput && queryCtx.currentPiStream) {
 				queryCtx.turnOutput.stopReason = wasAborted ? "aborted" : "error";
 				queryCtx.turnOutput.errorMessage ??= errorMessage(error);
-				const stream = queryCtx.currentPiStream;
-				stream.push({ type: "error", reason: wasAborted ? "aborted" : "error", error: queryCtx.turnOutput });
-				markStreamComplete(stream);
-				stream.end();
-				queryCtx.currentPiStream = null;
+				endCurrentPiStream(queryCtx, { type: "error", reason: wasAborted ? "aborted" : "error", error: queryCtx.turnOutput });
 			}
 		};
 		// A query failure (SDK rejection, error result, abort). onAbort already
 		// committed an aborted query's final snapshot. Its save follows child exit
 		// in the finally below; a failure there is fatal, never retried.
 		const failQuery = (error: unknown) => {
-			if (abandonedQueries.has(sdkQuery)) return;
+			if (queryCtx.discarded) return;
 			try { if (!wasAborted) commitRecording(true); }
 			finally { failStream(error); }
 		};
 
 		// Background consumer — its recording and CAS token belong to this query.
-		void consumeQuery(sdkQuery, customToolNameToPi, model, () => wasAborted, queryCtx, traceQueryId)
+		void consumeQuery(sdkQuery, customToolNameToPi, model, () => wasAborted, queryCtx)
 			.then(async ({ capturedSessionId, failure }) => {
-				if (abandonedQueries.has(sdkQuery)) return;
+				if (queryCtx.discarded) return;
 				if (capturedSessionId && capturedSessionId !== syncResult.targetSessionId) {
 					// A protocol violation is fatal and commits nothing, but the turn still ends.
 					const error = new Error(`Claude Code initialized unexpected session ${capturedSessionId}; expected ${syncResult.targetSessionId}`);
@@ -2375,7 +2306,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 				if (wasAborted) return failQuery(new Error("Operation aborted"));
 				queryCtx.activeQuery = null;
 				activeQueryContexts.delete(queryCtx);
-				finalizeCurrentStream(queryCtx, queryCtx.turnOutput?.stopReason);
+				finalizeCurrentStream(queryCtx);
 				traceEvent("query-end", { queryId: traceQueryId, outcome: "complete", ccSession: syncResult.targetSessionId });
 			}, failQuery)
 			.finally(async () => {
@@ -2393,7 +2324,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 				try { await persistRecording(); }
 				finally {
 					if (syncResult.created && !recording.hasProgress) deleteSession(syncResult.targetSessionId, cwd, process.env.CLAUDE_CONFIG_DIR);
-					if (sessionWriters.get(syncResult.targetSessionId) === childProcess.exited) sessionWriters.delete(syncResult.targetSessionId);
+					releaseWriter();
 				}
 			});
 
@@ -2404,251 +2335,25 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		if (queryCtx.discarded) return;
 		activeQueryContexts.delete(queryCtx);
 		const output = newAssistantOutput(model, "", options?.signal?.aborted ? "aborted" : "error", errorMessage(error));
-		stream.push({ type: "error", reason: output.stopReason as "error" | "aborted", error: output });
-		markStreamComplete(stream);
-		stream.end();
+		endStream(stream, { type: "error", reason: output.stopReason as "error" | "aborted", error: output });
 		queryCtx.currentPiStream = null;
 	});
 	return stream;
 }
 
-// --- AskClaude: prompt and wait ---
-
-async function promptAndWait(
-	prompt: string,
-	mode: "full" | "read" | "none",
-	toolCalls: Map<string, ToolCallState>,
-	signal?: AbortSignal,
-	options?: {
-		systemPrompt?: string;
-		appendSkills?: boolean;
-		onStreamUpdate?: (responseText: string) => void;
-		model?: string;
-		thinking?: string;
-		isolated?: boolean;
-		context?: Context["messages"];
-		/** pi session the calling tool ran in — AskClaude's conversation continues
-	 *  the session that called it, so its sync and capture key that mirror. */
-		piSessionId?: string | null;
-	},
-): Promise<{ responseText: string; stopReason: string }> {
-	const cwd = sessionCwdFor(options?.piSessionId);
-	assertSessionCwd(cwd);
-	const requestedModel = options?.model ?? "opus";
-	const model = resolveModel(requestedModel);
-	const modelId = model?.id ?? requestedModel;
-	const cliModel = model ? claudeCodeModelId(model, longContextSettings) : modelId;
-
-	// AskClaude reads the provider mirror but never writes it or appends to
-	// its file. Same-model calls fork the last valid boundary; other models import.
-	const askClaudeSessionId = options?.piSessionId ?? null;
-	const traceQueryId = traceId("askclaude");
-	await waitForSessionWriter(sessionStateFor(askClaudeSessionId)?.ccSessionId, signal);
-	const contextWithPrompt = [...(options?.context ?? []), { role: "user" as const, content: prompt, timestamp: Date.now() }];
-	const sync = syncSharedSession(contextWithPrompt, cwd, undefined, cliModel, options?.isolated ? null : askClaudeSessionId, traceQueryId, false, !options?.isolated);
-	const resumeSessionId = sync.sessionId;
-
-	// Mode → disallowed tools
-	const disallowedTools = MODE_DISALLOWED_TOOLS[mode];
-
-	// AskClaude uses Claude Code's native Read tool rather than Pi's MCP bridge, so
-	// pi's tool layout (codemode included) has no bearing on whether skills are readable.
-	// Same resolver as the provider path: a prompt neither recorded nor derivable
-	// throws here too, rather than silently sending Claude Code no skills.
-	//
-	// Resolved only when the answer would be used. The throw is justified by what a
-	// miss would cost, so where it costs nothing — skills switched off, or no reader
-	// to open a skill file with — an unrelated miss must not fail the call.
-	//
-	// systemPromptMode: false suppresses Pi content here as it does on the provider
-	// path. "replace" deliberately does not strip Claude Code's preset on this path —
-	// AskClaude runs Claude Code's own tools, so the preset's tool and permission
-	// guidance is load-bearing here in a way it is not for the provider, where pi
-	// executes every tool and Claude Code starts with `tools: []`.
-	const askClaudeSystemPromptMode = resolveSystemPromptMode(providerSettings);
-	const skillReadTool = disallowedTools.includes("Read") ? "none" : "native";
-	const skillCapture = askClaudeSystemPromptMode !== false && options?.appendSkills !== false && skillReadTool !== "none"
-		? promptCaptures.resolveOrDerive(options?.systemPrompt)
-		: undefined;
-	const skillsBlock = skillCapture
-		? renderSkillsBlock(collectPromptSkills(skillCapture), skillReadTool)
-		: undefined;
-
-	// Effort
-	const effort = options?.thinking && options.thinking !== "off"
-		? REASONING_TO_EFFORT[options.thinking] : undefined;
-
-	const claudeExecutable = providerSettings.pathToClaudeCodeExecutable;
-
-	const extraArgs: Record<string, string | null> = {
-		"strict-mcp-config": null,
-		model: cliModel,
-	};
-	if (effort) extraArgs["thinking-display"] = "summarized";
-
-	debug("askClaude:",
-		`mode=${mode} model=${modelId} cliModel=${cliModel} effort=${effort ?? "default"}`,
-		`isolated=${options?.isolated ?? false} resume=${resumeSessionId?.slice(0, 8) ?? "none"}`,
-		`sysPromptMode=${askClaudeSystemPromptMode} skills=${Boolean(skillsBlock)} promptLen=${prompt.length}`);
-
-	// skills: [] suppresses Claude Code's own skill listing, a system-reminder naming every
-	// skill under the ~/.claude estate. The provider path gets this for free — `tools: []`
-	// removes the Skill tool and the listing with it — but AskClaude runs on CC's native
-	// tools, so it has to be asked for. Pi-side skills still arrive via skillsBlock below,
-	// which is meant to be the only channel.
-	const cliDebug = makeCliDebugOptions("askclaude");
-	const childProcess = new QueryProcess(cliDebug.stderr);
-	const stopWriting = () => { sessionWriters.set(sync.targetSessionId, childProcess.exited); };
-	let sdkQuery: ReturnType<typeof query>;
-	try { sdkQuery = queryImpl({
-		prompt,
-		options: {
-			cwd,
-			env: traceQueryStart(traceQueryId, { kind: "askclaude", piSessionId: askClaudeSessionId, resume: resumeSessionId, model: cliModel, mode, isolated: Boolean(options?.isolated) }, ccChildEnv()),
-			permissionMode: "bypassPermissions",
-			settings: { ...claudeCodeSettings(providerSettings), claudeMdExcludes: CLAUDE_MD_EXCLUDES },
-			skills: [],
-			...(disallowedTools.length ? { disallowedTools } : {}),
-			...(effort ? { effort } : {}),
-			// Preset unconditionally: omitting it leaves the child on the SDK's bare default,
-			// without the tool and permission guidance the bridge relies on everywhere else.
-			// Whether pi has skills to append is unrelated to whether the child needs that.
-			systemPrompt: { type: "preset", preset: "claude_code", append: skillsBlock },
-			// User settings only, as on the provider path.
-			settingSources: ["user"] as SettingSource[],
-			extraArgs,
-			...(resumeSessionId ? { resume: resumeSessionId } : {}),
-			...(sync.forkAt ? { forkSession: true, resumeSessionAt: sync.forkAt } : {}),
-			...(sync.created && (!resumeSessionId || sync.forkAt) ? { sessionId: sync.targetSessionId } : {}),
-			...(options?.isolated ? { persistSession: false } : {}),
-			...(claudeExecutable ? { pathToClaudeCodeExecutable: claudeExecutable } : {}),
-			...cliDebug,
-			spawnClaudeCodeProcess: childProcess.spawn,
-		},
-	}); } catch (error) {
-		stopWriting();
-		childProcess.terminate();
-		await childProcess.exited;
-		if (sync.created) deleteSession(sync.targetSessionId, cwd, process.env.CLAUDE_CONFIG_DIR);
-		if (sessionWriters.get(sync.targetSessionId) === childProcess.exited) sessionWriters.delete(sync.targetSessionId);
-		throw error;
-	}
-
-	// Abort handling
-	let wasAborted = false;
-	const onAbort = () => {
-		wasAborted = true;
-		stopWriting();
-		void sdkQuery.interrupt().catch(() => {});
-		sdkQuery.close();
-		childProcess.close();
-	};
-	signal?.addEventListener("abort", onAbort, { once: true });
-
-	let madeProgress = false;
-	let responseText = "";
-	let sdkMessageCount = 0;
-	let textDeltaCount = 0;
-	let resultSubtype: string | undefined;
-
-	try {
-		if (signal?.aborted) { onAbort(); throw new Error("Aborted"); }
-		for await (const message of sdkQuery) {
-			if (wasAborted) break;
-			sdkMessageCount++;
-
-			switch (message.type) {
-				case "stream_event": {
-					const event = (message as SDKMessage & { event: any }).event;
-					// Text deltas → accumulate and stream
-					if (event?.type === "content_block_delta" && event.delta?.type === "text_delta") {
-						responseText += event.delta.text;
-						textDeltaCount++;
-						options?.onStreamUpdate?.(responseText);
-					}
-					// Tool call start → track for action summary progress
-					if (event?.type === "content_block_start" && event.content_block?.type === "tool_use") {
-						debug(`askClaude: tool_use start: ${event.content_block.name}`);
-						toolCalls.set(event.content_block.id, {
-							name: mapToolName(event.content_block.name),
-							status: "running",
-						});
-					}
-					break;
-				}
-				case "assistant": {
-					if (message.message.model !== "<synthetic>" && !message.aborted) madeProgress = true;
-					// Update tool calls with full input for action summary
-					for (const block of (message as any).message?.content ?? []) {
-						if (block.type === "tool_use") {
-							toolCalls.set(block.id, {
-								name: mapToolName(block.name),
-								status: "complete",
-								rawInput: block.input,
-							});
-						}
-					}
-					break;
-				}
-				case "result": {
-					resultSubtype = message.subtype;
-					const r = message as any;
-					if (r.usage) {
-						debug(`askClaude: result usage: in=${r.usage.input_tokens} out=${r.usage.output_tokens} cacheRead=${r.usage.cache_read_input_tokens ?? 0} cacheWrite=${r.usage.cache_creation_input_tokens ?? 0} turns=${r.num_turns ?? "?"}`);
-					}
-					// Claude Code reports an API failure with `is_error` on a result whose
-					// subtype is still "success", so without this the error text was returned
-					// as Claude's answer and pi's model read a 429 as content. Throwing hands
-					// it to the tool's own catch, which renders it as an error result.
-					const failure = wasAborted ? undefined : resultErrorText(message);
-					if (failure) throw new Error(failure);
-					if (!responseText && message.subtype === "success" && message.result) {
-						responseText = message.result;
-					}
-					break;
-				}
-			}
-		}
-
-		const stopReason = wasAborted ? "cancelled" : "stop";
-		debug(`askClaude: done`,
-			`stopReason=${stopReason} resultSubtype=${resultSubtype ?? "none"}`,
-			`sdkMessages=${sdkMessageCount} textDeltas=${textDeltaCount} responseLen=${responseText.length}`,
-			`toolCalls=${toolCalls.size}`);
-		return { responseText, stopReason };
-	} finally {
-		signal?.removeEventListener("abort", onAbort);
-		traceEvent("query-end", { queryId: traceQueryId, aborted: wasAborted, resultSubtype: resultSubtype ?? null });
-		stopWriting();
-		sdkQuery.close();
-		childProcess.close();
-		await childProcess.exited;
-		if (sync.created && !madeProgress) deleteSession(sync.targetSessionId, cwd, process.env.CLAUDE_CONFIG_DIR);
-		if (sessionWriters.get(sync.targetSessionId) === childProcess.exited) sessionWriters.delete(sync.targetSessionId);
-	}
-}
-
 // --- Extension registration ---
 
-const PREVIEW_MAX_CHARS = 1000;
-const PREVIEW_MAX_LINES = 6;
-
-let askClaudeToolName = "AskClaude";
-
 export default function (pi: ExtensionAPI) {
-	const config = loadConfig(process.cwd());
-	let askClaudeDeprecationNoticeShown = Boolean(config.askClaudeDeprecationShown);
-	const rev = bridgeRevision();
-	debug(`bridge: version=${rev.version} commit=${rev.revision?.slice(0, 8)} dirty=${Boolean(rev.dirty)} sdk=${packageVersion("@anthropic-ai/claude-agent-sdk")} pi=${PI_VERSION}`);
+	const config = loadConfig();
+	debug(`bridge: version=${BRIDGE_VERSION} sdk=${packageVersion("@anthropic-ai/claude-agent-sdk")} pi=${PI_VERSION}`);
 	debug("loadConfig:", JSON.stringify(config));
 	providerSettings = config.provider ?? {};
-	registerLimits(pi, () => ({
-		cwd: process.cwd(),
-		env: ccChildEnv(),
-		...(providerSettings.pathToClaudeCodeExecutable
-			? { pathToClaudeCodeExecutable: providerSettings.pathToClaudeCodeExecutable } : {}),
-	}), () => [...activeQueryContexts].map(c => c.activeQuery).find(Boolean));
-	// We need these settings to know if we're eligible for 1M context on certain models
+	// Fork: serve subscription quota snapshots over pi events, reusing a live query when there is one.
+	registerLimits(pi, () => {
+		const executable = providerSettings.pathToClaudeCodeExecutable || bundledClaudeExecutable();
+		return { cwd: process.cwd(), env: ccChildEnv(), ...(executable ? { pathToClaudeCodeExecutable: executable } : {}) };
+	}, () => [...activeQueryContexts].map((c) => c.activeQuery).find(Boolean));
+	// Opus 4.6 and Sonnet 4.6 need these settings to know if they're eligible for 1M context
 	// Validate at the boundary: a non-array here would throw inside every
 	// claudeCodeModelId call and brick the extension at activation.
 	const forceTwoHundredK = Array.isArray(providerSettings.forceTwoHundredK)
@@ -2661,19 +2366,14 @@ export default function (pi: ExtensionAPI) {
 	};
 	const registeredModels = applyLongContext(MODELS, longContextSettings);
 	if (registeredModels.length === 0) {
-		console.error("claude-bridge: no models available from pi-ai's anthropic catalog — update @earendil-works/pi-ai (requires >=0.86.1)");
+		console.error("claude-bridge: no models available from pi-ai's anthropic catalog — update @earendil-works/pi-ai (requires >=1.5.1)");
 	}
 
-	if (!config.startupNoticeShown && config.provider?.plan === undefined) {
-		pendingNotices.push('Are you using a Max plan? You need to set provider.plan to "max" to unlock 1M context in Opus.');
-	}
-
-	// Pi session lifecycle events: drop rewrite marks and the stream registration
+	// Pi session lifecycle events: drop the stream registration
 	const clearSession = (event: string) => {
-		// Mirrors stay: each is keyed by its own pi session id and matches its
-		// persisted pointer, so switching to another session erases none of them.
+		// Mirrors and rewrite marks stay: each is keyed by its own pi session id,
+		// so switching sessions or another session's shutdown erases none of them.
 		debug(`${event}: retaining ${sharedSessions.size} shared session${sharedSessions.size === 1 ? "" : "s"}`);
-		historyRewrittenBySession.clear();
 
 		// Clear the global streamSimple if this instance registered it.
 		// This allows /reload to work — the old instance clears the flag so
@@ -2685,11 +2385,20 @@ export default function (pi: ExtensionAPI) {
 		}
 	};
 	pi.on("session_start", (event, ctx) => {
-		piUI = ctx.ui;
-		piMode = ctx.mode;
+		if (ctx.ui && ctx.hasUI !== false) piUI = ctx.ui;
 		rememberSessionCwd(ctx.sessionManager.getSessionId(), ctx.cwd);
 		if (event.reason === "new" || event.reason === "resume" || event.reason === "fork") {
 			clearSession(`session_start:${event.reason}`);
+		}
+		if (event.reason === "fork" && event.previousSessionFile) inheritSessionState(event.previousSessionFile, ctx.sessionManager.getSessionId());
+		// At session start, not the first bridge query: AskClaude users run other providers.
+		// Last, so a host API that throws here can't skip the session bookkeeping above.
+		if (config.askClaude?.enabled === true && !askClaudeWarningShown) {
+			askClaudeWarningShown = true;
+			// Optional calls: hosts that load pi extensions (oh-my-pi) may not implement every API.
+			if (!pi.getAllTools?.().some((tool) => tool.name === "AskClaude")) {
+				ctx.ui?.notify?.(`claude-bridge: AskClaude is now a separate package. Install it with \`pi install npm:pi-claude-bridge-askclaude\`, or remove "askClaude" from ${globalConfigPath()}.`, "warning");
+			}
 		}
 	});
 	pi.on("session_before_compact", (event, ctx) => {
@@ -2698,62 +2407,11 @@ export default function (pi: ExtensionAPI) {
 	pi.on("session_before_tree", (event, ctx) => {
 		rememberSummarySession(event.signal, ctx.sessionManager.getSessionId());
 	});
-	// `--system-prompt` replaces pi's default rather than adding to it, but Claude
-	// Code's preset carries its own tool and permission guidance that the bridge
-	// still depends on, so both flags are forwarded as an append.
-	//
-	// The options (custom/append/contextFiles/skills/sections) are pi config, stable across a
-	// turn; only the auto-generated tool list in the rendered prompt varies. Stash them
-	// at before_agent_start so the agent_start recording below can reuse them.
-	type RecordOptions = Parameters<typeof recordSystemPrompt>[2];
-	let lastSystemPromptOptions: RecordOptions | undefined;
-	function recordSystemPrompt(source: string, systemPrompt: string | undefined, options: {
-		customPrompt?: string;
-		appendSystemPrompt?: string;
-		contextFiles?: { path: string; content: string }[];
-		skills?: Parameters<typeof promptCaptures.record>[1]["skills"];
-		sections?: Record<string, string>;
-		selectedTools?: string[];
-	} | undefined) {
-		if (!systemPrompt) return;
-		const hasRead = !options?.selectedTools || options.selectedTools.includes("read");
-		promptCaptures.record(systemPrompt, {
-			custom: options?.customPrompt,
-			append: options?.appendSystemPrompt,
-			contextFiles: options?.contextFiles ?? [],
-			skills: hasRead ? options?.skills ?? [] : [],
-			sections: options?.sections,
-		}, source);
-	}
-	pi.on("before_agent_start", (event) => {
-		lastSystemPromptOptions = event.systemPromptOptions;
-		recordSystemPrompt("before_agent_start", event.systemPrompt, event.systemPromptOptions);
-	});
-	// The prompt the provider actually queries with is the fully-widened one: MCP tool
-	// descriptions merge into the system prompt only after their servers connect, which
-	// is after before_agent_start. ctx.getSystemPrompt() returns that widened prompt by
-	// agent_start (verified: before_agent_start=10,988 chars vs agent_start/query=23,479).
-	// A subagent embeds the widened parent prompt verbatim (pi-subagents reads
-	// ctx.getSystemPrompt() at dispatch), so unless the widened prompt is a capture key
-	// too, the child's turn resolves against nothing, falls to a verbatim side request,
-	// and ships pi's harness — tripping the server's third-party plan-eligibility check
-	// ("out of extra usage"). Recording it here, before the query, restores the match.
-	//
-	// agent_start also captures a handler-returned forceSystemPrompt, which
-	// buildSystemPrompt renders verbatim.
+	// The provider forwards pi's system message whole (toBridgeContext), so there is
+	// nothing to record here. agent_start still clears a stale tool rejection: a
+	// terminating tool can end the previous run without consuming its rejection (#218).
 	pi.on("agent_start", (_event, ctx) => {
-		recordSystemPrompt("agent_start", ctx.getSystemPrompt(), lastSystemPromptOptions);
-	});
-
-	// Mid-run re-renders: turn_start fires before every turn (first turn included)
-	// after the turn's prompt is final: prepareNextTurnWithContext has
-	// re-rendered the options (pi's section-based prompt) and any mid-run
-	// setActiveToolsByName rebuild has already landed. Re-keying at each boundary
-	// the prompt can change at keeps exact-match alive mid-run. The stashed options can
-	// lag a mid-run tool-loadout change, which skews the hasRead skills filter until the
-	// next before_agent_start — accepted: a stale skills list beats failing the turn.
-	pi.on("turn_start", (_event, ctx) => {
-		recordSystemPrompt("turn_start", ctx.getSystemPrompt(), lastSystemPromptOptions);
+		rejectedToolCalls.delete(ctx.sessionManager.getSessionId());
 	});
 	pi.on("session_shutdown", (_event, ctx) => {
 		forgetSessionCwd(ctx.sessionManager.getSessionId());
@@ -2785,8 +2443,10 @@ export default function (pi: ExtensionAPI) {
 	// Claude Code models expect bash to time out (CC's default is 120s); pi's bash has none.
 	// Set it on the execution copy pi hands tool_call handlers, not in the stored call, so
 	// pi's history keeps the arguments CC sent and a rebuild matches CC's records (#203).
+	// A `background: true` call (added by an extension) doesn't block the turn, so it gets no default.
 	pi.on("tool_call", (event, ctx) => {
-		if (isToolCallEventType("bash", event) && event.input.timeout == null && ctx.model?.provider === PROVIDER_ID) {
+		if (isToolCallEventType("bash", event) && event.input.timeout == null && ctx.model?.provider === PROVIDER_ID
+			&& (event.input as { background?: unknown }).background !== true) {
 			event.input.timeout = 120;
 		}
 	});
@@ -2803,8 +2463,7 @@ export default function (pi: ExtensionAPI) {
 	// stream fn:
 	//
 	// - The FIRST instance claims ACTIVE_STREAM_SIMPLE_KEY and registers its own
-	//   streamClaudeAgentSdk. It is the serving instance: MARK_REBUILD_HOOKS_KEY
-	//   and the shared captures already forward other instances' events to it.
+	//   streamClaudeAgentSdk. It is the serving instance.
 	// - A LATER instance registers the serving instance's stream fn, not its own.
 	//   When the host passes the parent's registry down (pi-subagents >=0.14.3),
 	//   this writes back the fn that is already there, so the parent's parked
@@ -2813,9 +2472,9 @@ export default function (pi: ExtensionAPI) {
 	//   pi-web), the provider exists there too, so claude-bridge/* dispatches
 	//   resolve instead of failing with "Model not found" (#91).
 	//
-	// The previous policy deferred later instances to session_start. Hosts that
-	// build registries without a session never fire it, so after the first
-	// request every pi-web model list came back without claude-bridge.
+	// Upstream defers later instances to session_start. Hosts that build
+	// registries without a session never fire it, so after the first request
+	// every pi-web model list came back without claude-bridge (fork fix).
 	//
 	// On session_shutdown (including /reload), clearSession() resets
 	// ACTIVE_STREAM_SIMPLE_KEY so a freshly loaded module can serve again.
@@ -2831,127 +2490,13 @@ export default function (pi: ExtensionAPI) {
 		apiKey: "not-used",
 		api: "claude-bridge",
 		models: registeredModels,
-		// Cast: the Provider interface passes a TranscriptContext; the bridge takes plain
-		// Context models (toBridgeContext normalizes at the stream entry points).
-		streamSimple: g[ACTIVE_STREAM_SIMPLE_KEY] as any,
+		streamSimple: g[ACTIVE_STREAM_SIMPLE_KEY],
 	});
 
-	// --- AskClaude tool ---
-
-	const askConf = config.askClaude;
-	const askDefaults = resolveAskClaudeDefaults(askConf);
-	askClaudeToolName = askConf?.name ?? "AskClaude";
-
-	if (askConf?.enabled) {
-		const askClaudeParams = buildAskClaudeParams(askDefaults);
-		pi.registerTool<typeof askClaudeParams>({
-			name: askConf?.name ?? "AskClaude",
-			label: askConf?.label ?? "Ask Claude Code",
-			description: askClaudeToolDescription(askDefaults, askConf?.description),
-			parameters: askClaudeParams,
-			renderCall(args, theme) {
-				let text = theme.fg("mdLink", theme.bold("AskClaude "));
-				const tags = askClaudeCallTags(args, askDefaults);
-				if (tags.length) text += `${theme.fg("accent", `[${tags.join(", ")}]`)} `;
-				const truncated = args.prompt.length > PREVIEW_MAX_CHARS ? args.prompt.substring(0, PREVIEW_MAX_CHARS) : args.prompt;
-				const lines = truncated.split("\n").slice(0, PREVIEW_MAX_LINES);
-				text += theme.fg("muted", `"${lines.join("\n")}"`);
-				if (args.prompt.length > PREVIEW_MAX_CHARS || args.prompt.split("\n").length > PREVIEW_MAX_LINES) text += theme.fg("dim", " …");
-				return new Text(text, 0, 0);
-			},
-			renderResult(result, { expanded, isPartial }, theme) {
-				if (isPartial) {
-					const status = result.content[0]?.type === "text" ? result.content[0].text : "working...";
-					return new Text(theme.fg("mdLink", "◉ Claude Code ") + theme.fg("muted", status), 0, 0);
-				}
-
-				const details = result.details as { prompt?: string; executionTime?: number; actions?: string; error?: boolean } | undefined;
-				const body = result.content[0]?.type === "text" ? result.content[0].text : "";
-
-				let text = details?.error
-					? theme.fg("error", "✗ Claude Code error")
-					: theme.fg("mdLink", "✓ Claude Code");
-
-				if (details?.executionTime) text += ` ${theme.fg("dim", `${(details.executionTime / 1000).toFixed(1)}s`)}`;
-				if (details?.actions) text += ` ${theme.fg("muted", details.actions)}`;
-
-				if (expanded) {
-					if (details?.prompt) text += `\n${theme.fg("dim", `Prompt: ${details.prompt}`)}`;
-					if (details?.prompt && body) text += `\n${theme.fg("dim", "─".repeat(40))}`;
-					if (body) text += `\n${theme.fg("toolOutput", body)}`;
-				} else {
-					const truncated = body.length > PREVIEW_MAX_CHARS ? body.substring(0, PREVIEW_MAX_CHARS) : body;
-					const lines = truncated.split("\n").slice(0, PREVIEW_MAX_LINES);
-					if (lines.length) text += `\n${theme.fg("toolOutput", lines.join("\n"))}`;
-					if (body.length > PREVIEW_MAX_CHARS || body.split("\n").length > PREVIEW_MAX_LINES) text += `\n${theme.fg("dim", `… (${keyHint("app.tools.expand", "to expand")})`)}`;
-
-				}
-
-				return new Text(text, 0, 0);
-			},
-			async execute(_id, params, signal, onUpdate, ctx) {
-				if (!askClaudeDeprecationNoticeShown && piMode === "tui") {
-					ctx.ui.notify("AskClaude is deprecated and may be removed in a future release. The Claude Code provider remains supported.", "warning");
-					markAskClaudeDeprecationNoticeShown();
-					askClaudeDeprecationNoticeShown = true;
-				}
-
-				// Guard: circular delegation
-				if (ctx.model?.baseUrl === "claude-bridge") {
-					debug("askClaude: blocked circular delegation (active provider is claude-bridge)");
-					return {
-						content: [{ type: "text" as const, text: "Error: AskClaude cannot be used when the active provider is claude-bridge — you're already running through Claude Code." }],
-						details: { error: true },
-					};
-				}
-
-				const mode = resolveAskClaudeMode(params.mode, askDefaults);
-				const isolated = params.isolated ?? askDefaults.isolated;
-				const toolCalls = new Map<string, ToolCallState>();
-				const start = Date.now();
-
-				const progressInterval = setInterval(() => {
-					const elapsed = ((Date.now() - start) / 1000).toFixed(0);
-					const summary = buildActionSummary(toolCalls);
-					const status = summary ? `${elapsed}s — ${summary}` : `${elapsed}s — working...`;
-					onUpdate?.({
-						content: [{ type: "text", text: status }],
-						details: { prompt: params.prompt, executionTime: Date.now() - start },
-					});
-				}, 1000);
-
-				try {
-					const result = await promptAndWait(params.prompt, mode, toolCalls, signal, {
-						systemPrompt: ctx.getSystemPrompt(),
-						appendSkills: askConf?.appendSkills,
-						model: params.model,
-						thinking: params.thinking,
-						isolated,
-						context: isolated ? undefined : buildSessionContext(ctx.sessionManager.getBranch()).messages as Context["messages"],
-						piSessionId: ctx.sessionManager.getSessionId(),
-					});
-					clearInterval(progressInterval);
-					onUpdate?.({ content: [{ type: "text", text: "" }], details: {} });
-					const executionTime = Date.now() - start;
-					const actions = buildActionSummary(toolCalls);
-
-					const text = actions
-						? `${result.responseText}\n\n[Claude Code actions: ${actions}]`
-						: result.responseText;
-					return {
-						content: [{ type: "text" as const, text }],
-						details: { prompt: params.prompt, executionTime, actions },
-					};
-				} catch (err) {
-					clearInterval(progressInterval);
-					debug(`askClaude error: mode=${mode}, model=${params.model ?? "default"}, isolated=${isolated}, elapsed=${((Date.now() - start) / 1000).toFixed(1)}s, error=`, err);
-					const msg = errorMessage(err);
-					return {
-						content: [{ type: "text" as const, text: `Error: ${msg}` }],
-						details: { prompt: params.prompt, executionTime: Date.now() - start, error: true },
-					};
-				}
-			},
-		});
-	}
+	// Extensions that call pi-ai's complete()/stream() directly resolve the api id in
+	// pi-ai's own registry, which pi.registerProvider doesn't fill. One process-wide
+	// entry, never removed (/reload clears the registry itself): streamDirectCall
+	// holds no session state, so the latest activation's copy serves every session,
+	// including ones that outlive it. Its config (executable, long context) wins too.
+	registerApiProvider({ api: "claude-bridge", stream: streamDirectCall, streamSimple: streamDirectCall });
 }

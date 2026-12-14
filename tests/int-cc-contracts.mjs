@@ -11,8 +11,7 @@
 // as soon as the message they care about arrives. Run the whole file on every
 // @anthropic-ai/claude-agent-sdk or Claude Code bump.
 //
-// Verified against: SDK 0.3.308 / Claude Code 2.1.308. package.json declares
-// ^0.3.308 and package-lock.json resolves 0.3.308.
+// Verified against: SDK 0.3.321 / Claude Code 2.1.321. package.json pins 0.3.321.
 //
 // Assumptions that are NOT covered here, and why:
 //   - DISABLE_AUTO_COMPACT=1 stops CC-side autocompaction. Provoking it needs a
@@ -31,7 +30,7 @@ import { randomUUID } from "node:crypto";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { createServer } from "node:http";
-import { mkdtempSync, rmSync, writeFileSync, readFileSync, statSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { query } from "@anthropic-ai/claude-agent-sdk";
@@ -40,7 +39,7 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprot
 import { createSession, deleteSession, getProjectDir, openSession, repairToolPairing } from "cc-session-io";
 
 const CWD = process.cwd();
-const MODEL = "claude-haiku-4-5";
+const MODEL = "claude-haiku-5-5";
 // Claude Code's own extension to the MCP tools/call params, not part of the MCP
 // spec. Set in claude-code-rip src/services/mcp/client.ts. src/mcp-server.ts
 // throws when it is absent, so this key is load-bearing for every tool call.
@@ -200,7 +199,7 @@ test("is_error can be true on a result whose subtype is still success", { timeou
 	const streamEventTypes = [];
 	try {
 		for await (const message of query({
-			prompt: `Summarize this in one word:\n${"banana ".repeat(220_000)}`,
+			prompt: `Summarize this in one word:\n${"banana ".repeat(1_100_000)}`,
 			options: providerOptions({ maxTurns: 1, persistSession: false, includePartialMessages: true }),
 		})) {
 			if (message.type === "stream_event") streamEventTypes.push(message.event?.type);
@@ -282,7 +281,8 @@ test("message_delta usage carries thinking tokens nested under output_tokens_det
 	// fails here instead of going quiet again.
 	const deltaUsages = [];
 	for await (const message of query({
-		prompt: "Think briefly about what 17 * 23 is, then state just the number.",
+		// Hard enough that adaptive thinking doesn't skip it; 17 * 23 gets no thinking.
+		prompt: "How many positive integers below 1000 are divisible by 3 or 5 but not by 7? Reply with just the number.",
 		options: providerOptions({ includePartialMessages: true, effort: "medium", maxTurns: 1, persistSession: false }),
 	})) {
 		if (message.type === "stream_event" && message.event?.type === "message_delta" && message.event.usage) {
@@ -637,7 +637,8 @@ test("a truncating fork preserves parallel results outside the leaf's parent pat
 	const options = providerOptions({
 		cwd, maxTurns: 3,
 		mcpServers: toolServer([noArgTool("alpha"), noArgTool("beta")], calls),
-		env: { ...process.env, ANTHROPIC_BASE_URL: api.url, ENABLE_CLAUDEAI_MCP_SERVERS: "0", DISABLE_AUTO_COMPACT: "1", CLAUDE_CODE_ELEGANT_MEADOW: "0" },
+		// As in production: otherwise CC's session-title request takes the stub's tool calls.
+		env: { ...process.env, ANTHROPIC_BASE_URL: api.url, ENABLE_CLAUDEAI_MCP_SERVERS: "0", DISABLE_AUTO_COMPACT: "1", CLAUDE_CODE_ELEGANT_MEADOW: "0", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" },
 	});
 	try {
 		const seed = await collect(query({ prompt: "Call alpha and beta in parallel.", options }));
@@ -711,6 +712,55 @@ test("a steer replayed after a completed turn has its own user record after that
 		const steerAt = session.records.findIndex((r) => r.uuid === steerUuid);
 		assert.ok(firstAt >= 0 && steerAt > firstAt, "late steer must follow the already completed assistant");
 		assert.equal(session.records[steerAt].type, "user", "a later-turn steer is a user record, not a queued_command attachment");
+		assert.ok(requests.some((r) => JSON.stringify(r.messages).includes("LATE-STEER")));
+	} finally {
+		release();
+		api.close();
+		rmSync(getProjectDir(cwd, process.env.CLAUDE_CONFIG_DIR), { recursive: true, force: true });
+		rmSync(cwd, { recursive: true, force: true });
+	}
+});
+
+test("a turn's opening input containing <task-notification> is recorded under its UUID and replayed", { timeout: 120_000 }, async () => {
+	// Both the query's prompt and a late steer CC runs as a later turn. CC 2.1.308
+	// replayed neither, so tapRecording also acknowledges each at its turn's first
+	// output, or the pending steer would hold stdin open forever.
+	const requests = [];
+	const api = await stubApi(requests);
+	const cwd = mkdtempSync(join(tmpdir(), "cc-tag-input-"));
+	const sessionId = randomUUID();
+	const uuids = [randomUUID(), randomUUID()];
+	const tagged = (text) => `<task-notification>\n<task-id>abc</task-id>\n<status>Done</status>\n</task-notification>\n${text}`;
+	let release;
+	const completed = new Promise((resolve) => { release = resolve; });
+	async function* prompts() {
+		yield { type: "user", message: { role: "user", content: tagged("Reply OK.") }, parent_tool_use_id: null, uuid: uuids[0] };
+		await completed;
+		yield { type: "user", message: { role: "user", content: tagged("Reply OK to LATE-STEER.") }, parent_tool_use_id: null, uuid: uuids[1], priority: "next" };
+	}
+	try {
+		const messages = [];
+		let results = 0;
+		for await (const message of query({
+			prompt: prompts(),
+			options: providerOptions({
+				cwd, sessionId,
+				extraArgs: { "strict-mcp-config": null, "replay-user-messages": null },
+				env: { ...process.env, ANTHROPIC_BASE_URL: api.url, ENABLE_CLAUDEAI_MCP_SERVERS: "0", DISABLE_AUTO_COMPACT: "1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" },
+			}),
+		})) {
+			messages.push(message);
+			if (message.type === "result" && ++results === 1) release();
+		}
+		assert.equal(results, 2, "both turns must complete");
+		assert.ok(uuids.every((uuid) => messages.some((m) => m.type === "user" && m.isReplay && m.uuid === uuid)), "CC stopped replaying input holding <task-notification>; keep tapRecording's first-output fallback");
+		const session = openSession({ sessionId, projectPath: cwd, claudeDir: process.env.CLAUDE_CONFIG_DIR });
+		const at = (uuid) => session.records.findIndex((r) => r.uuid === uuid);
+		const split = messages.findIndex((m) => m.type === "result");
+		const outputs = [messages.slice(0, split), messages.slice(split)].map((turn) => turn.find((m) => m.type === "assistant"));
+		for (const [turn, uuid] of uuids.entries()) {
+			assert.ok(at(uuid) >= 0 && at(uuid) < at(outputs[turn].uuid), `turn ${turn + 1}'s input must be recorded under its supplied UUID before its output`);
+		}
 		assert.ok(requests.some((r) => JSON.stringify(r.messages).includes("LATE-STEER")));
 	} finally {
 		release();
@@ -825,7 +875,9 @@ test("routing through the capture proxy does not change what CC sends", { timeou
 			options: providerOptions({
 				maxTurns: 1, persistSession: false, includePartialMessages: true,
 				mcpServers: toolServer([noArgTool("alpha")], []),
-				env: { ...process.env, ENABLE_CLAUDEAI_MCP_SERVERS: "0", DISABLE_AUTO_COMPACT: "1", ...extraEnv },
+				// As in production: otherwise CC's server-flag defaults add a token-countdown
+				// reminder on a direct connection only.
+				env: { ...process.env, ENABLE_CLAUDEAI_MCP_SERVERS: "0", DISABLE_AUTO_COMPACT: "1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", ...extraEnv },
 			}),
 		});
 		for await (const message of q) {
@@ -852,6 +904,39 @@ test("routing through the capture proxy does not change what CC sends", { timeou
 /** cache_control markers are breakpoint directives, not cache-keyed content — CC 2.1.280
  *  moves them (and a 1h ttl) between turns, so payload comparisons strip them. */
 const sansCacheControl = (m) => JSON.parse(JSON.stringify(m, (_k, v) => (v === null || v === undefined) ? v : (typeof v === "object" && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).filter(([key]) => key !== "cache_control")) : v)));
+
+test("CC replaces an empty MCP tool result with a no-output placeholder", { timeout: 120_000 }, async () => {
+	// src/convert.ts writes the same placeholder for results Claude Code never saw,
+	// so a rebuilt session says what CC would have said live.
+	const requests = [];
+	// The bridge sends an empty pi result as one blank text block (src/extract-tool-results.ts);
+	// whitespace-only text reaches CC as-is and counts as empty too (convert.ts trims).
+	const results = { failed: { content: [{ type: "text", text: "" }], isError: true }, spaces: { content: [{ type: "text", text: "  \n " }] }, ok: { content: [{ type: "text", text: "" }] } };
+	const api = await stubApi(requests, { toolCallsFirst: Object.keys(results).map((name) => `mcp__custom-tools__${name}`) });
+	const server = new McpServer({ name: "custom-tools", version: "1.0.0" }, { capabilities: { tools: {} } });
+	server.server.setRequestHandler(ListToolsRequestSchema, () => ({ tools: Object.keys(results).map(noArgTool) }));
+	server.server.setRequestHandler(CallToolRequestSchema, async (request) => results[request.params.name]);
+	try {
+		const { result } = await collect(query({
+			prompt: "Call every tool.",
+			options: providerOptions({
+				maxTurns: 3, persistSession: false,
+				mcpServers: { "custom-tools": { type: "sdk", name: "custom-tools", instance: server } },
+				env: { ...process.env, ANTHROPIC_BASE_URL: api.url, ENABLE_CLAUDEAI_MCP_SERVERS: "0", DISABLE_AUTO_COMPACT: "1", CLAUDE_CODE_ELEGANT_MEADOW: "0", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" },
+			}),
+		}));
+		assert.equal(result?.subtype, "success", JSON.stringify(result));
+		const sent = requests.at(-1).messages.flatMap((m) => (Array.isArray(m.content) ? m.content : [])).filter((b) => b.type === "tool_result");
+		assert.equal(sent.length, 3);
+		assert.equal(sent[0].content, "Command failed with no output");
+		assert.equal(sent[0].is_error, true);
+		assert.equal(sent[1].content, "(mcp__custom-tools__spaces completed with no output)");
+		// CC can append a <system-reminder> to the last result of a turn.
+		assert.match(sent[2].content, /^\(mcp__custom-tools__ok completed with no output\)/);
+	} finally {
+		api.close();
+	}
+});
 
 // --- Native instruction exclusions ---
 
@@ -884,6 +969,38 @@ test("claudeMdExcludes prevents native AGENTS.md from duplicating forwarded inst
 	} finally {
 		api.close();
 		rmSync(cwd, { recursive: true, force: true });
+	}
+});
+
+test("flag-level outputStyle:default overrides a user-level output style", { timeout: 120_000 }, async () => {
+	const requests = [];
+	const api = await stubApi(requests);
+	const configDir = mkdtempSync(join(tmpdir(), "cc-output-style-"));
+	const marker = `probe-style-${randomUUID()}`;
+	mkdirSync(join(configDir, "output-styles"));
+	writeFileSync(join(configDir, "output-styles", "probe.md"), `---\nname: Probe\ndescription: probe\n---\n${marker}\n`);
+	writeFileSync(join(configDir, "settings.json"), JSON.stringify({ outputStyle: "Probe" }));
+	try {
+		for (const overridden of [false, true]) {
+			const { result } = await collect(query({
+				prompt: "Reply OK.",
+				options: providerOptions({
+					maxTurns: 1, persistSession: false,
+					settingSources: ["user"],
+					env: { ...process.env, CLAUDE_CONFIG_DIR: configDir, ANTHROPIC_API_KEY: "stub", ANTHROPIC_BASE_URL: api.url, ENABLE_CLAUDEAI_MCP_SERVERS: "0", DISABLE_AUTO_COMPACT: "1" },
+					settings: overridden ? { outputStyle: "default" } : {},
+					systemPrompt: { type: "preset", preset: "claude_code" },
+				}),
+			}));
+			assert.equal(result?.subtype, "success");
+			const request = requests.at(-1);
+			assert.ok(request, "CC sent no request");
+			assert.equal(JSON.stringify(request).includes(marker), !overridden,
+				overridden ? "the user's output style survived outputStyle:default" : "CC did not load the user-level output style -- this test's control is obsolete");
+		}
+	} finally {
+		api.close();
+		rmSync(configDir, { recursive: true, force: true });
 	}
 });
 
@@ -1006,6 +1123,156 @@ test("CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS=1 stops CC resuming a turn 
 	} finally {
 		api.close();
 		for (const id of sessionIds) deleteSession(id, cwd, process.env.CLAUDE_CONFIG_DIR);
+		rmSync(cwd, { recursive: true, force: true });
+	}
+});
+
+test("resuming an inline prompt after a tool result preserves images without a synthetic reply (#274)", { timeout: 10_000 }, async () => {
+	const filler = "No response requested.";
+	const tinyPng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+	const cwd = mkdtempSync(join(tmpdir(), "cc-resume-274-contract-"));
+	const content = [{ type: "text", text: "INLINE-PROMPT-274" }, { type: "image", source: { type: "base64", media_type: "image/png", data: tinyPng } }];
+	async function run(inline) {
+		const requests = [];
+		const api = await stubApi(requests);
+		const session = createSession({ projectPath: cwd, claudeDir: process.env.CLAUDE_CONFIG_DIR, model: MODEL });
+		let q, finish;
+		try {
+			session.addUserMessage("Read marker.");
+			session.addAssistantMessage([{ type: "tool_use", id: "toolu_274", name: "mcp__custom-tools__read", input: {} }]);
+			session.addToolResultBlocks([{ type: "tool_result", tool_use_id: "toolu_274", content: "MARKER_OK" }]);
+			const uuid = inline ? session.addUserMessage(content) : randomUUID();
+			session.save();
+
+			const done = new Promise((resolve) => { finish = resolve; });
+			async function* input() {
+				if (!inline) yield { type: "user", message: { role: "user", content }, parent_tool_use_id: null, uuid };
+				await done;
+			}
+			q = query({
+				prompt: input(),
+				options: providerOptions({
+					cwd, resume: session.sessionId, maxTurns: 1,
+					extraArgs: { "strict-mcp-config": null, "replay-user-messages": null },
+					env: {
+						...process.env,
+						ANTHROPIC_BASE_URL: api.url,
+						ENABLE_CLAUDEAI_MCP_SERVERS: "0",
+						DISABLE_AUTO_COMPACT: "1",
+						CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+						CLAUDE_CODE_RESUME_INTERRUPTED_TURN: inline ? "1" : "",
+						CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS: inline ? "0" : "1",
+					},
+				}),
+			});
+			let replayed = false;
+			for await (const msg of q) {
+				if (msg.type === "user" && msg.isReplay && msg.uuid === uuid) replayed = true;
+				if (msg.type === "result") finish();
+			}
+			assert.equal(requests.length, 1);
+			return { replayed, messages: JSON.stringify(requests[0].messages), disk: readFileSync(session.jsonlPath, "utf8") };
+		} finally {
+			finish?.();
+			q?.close();
+			api.close();
+			deleteSession(session.sessionId, cwd, process.env.CLAUDE_CONFIG_DIR);
+		}
+	}
+	try {
+		const control = await run(false);
+		assert.ok(control.messages.includes(filler), "the stdin prompt did not trigger the filler");
+		const inline = await run(true);
+		assert.ok(!inline.messages.includes(filler) && !inline.disk.includes(filler), "Claude Code inserted a synthetic reply");
+		assert.ok(inline.messages.includes("MARKER_OK") && inline.messages.includes("INLINE-PROMPT-274") && inline.messages.includes(tinyPng));
+		assert.ok(inline.replayed, "Claude Code did not replay the written prompt UUID");
+		const users = inline.disk.trim().split("\n").map(JSON.parse).filter((r) =>
+			r.type === "user" && JSON.stringify(r.message.content).includes("INLINE-PROMPT-274"));
+		assert.equal(users.length, 1, "the inline prompt must appear exactly once");
+	} finally {
+		rmSync(cwd, { recursive: true, force: true });
+	}
+});
+
+test("an inline resume under a custom spawn needs --await-initialize to keep SDK MCP tools (#306)", { timeout: 30_000 }, async () => {
+	// A custom spawn stops the SDK adding --await-initialize itself. An inline
+	// resume then starts during CC's startup and can reach the API before CC reads
+	// the SDK's initialize. Without the flag, stdin is held until CC's first
+	// request, so the race loses however slowly CC starts. With it, CC can't
+	// dispatch before initialize, so stdin is released after 1s.
+	const marker = "SYSTEM-MARKER-306";
+	const cwd = mkdtempSync(join(tmpdir(), "cc-inline-306-contract-"));
+	async function run(awaitInitialize) {
+		const requests = [];
+		const api = await stubApi(requests);
+		const session = createSession({ projectPath: cwd, claudeDir: process.env.CLAUDE_CONFIG_DIR, model: MODEL });
+		let q, finish, gate, watchdog, stalled = false;
+		try {
+			session.addUserMessage("Read marker.");
+			session.addAssistantMessage([{ type: "tool_use", id: "toolu_306", name: "mcp__custom-tools__probe", input: {} }]);
+			session.addToolResultBlocks([{ type: "tool_result", tool_use_id: "toolu_306", content: "MARKER_OK" }]);
+			session.addUserMessage("INLINE-PROMPT-306");
+			session.save();
+
+			const done = new Promise((resolve) => { finish = resolve; });
+			async function* input() { await done; }
+			q = query({
+				prompt: input(),
+				options: providerOptions({
+					cwd, resume: session.sessionId, maxTurns: 1,
+					systemPrompt: { type: "preset", preset: "claude_code", append: marker },
+					mcpServers: toolServer([noArgTool("probe")], []),
+					spawnClaudeCodeProcess({ command, args, cwd: childCwd, env, signal }) {
+						const child = spawn(command, args, { cwd: childCwd, env, signal, stdio: ["pipe", "pipe", "pipe"] });
+						const write = child.stdin.write.bind(child.stdin), held = [], start = Date.now();
+						child.stdin.write = (...chunk) => (held.push(chunk), true);
+						gate = setInterval(() => {
+							if (awaitInitialize ? Date.now() - start < 1000 : !requests.length) return;
+							clearInterval(gate);
+							child.stdin.write = write;
+							for (const chunk of held) write(...chunk);
+						}, 10);
+						return child;
+					},
+					extraArgs: { "strict-mcp-config": null, ...(awaitInitialize ? { "await-initialize": null } : {}) },
+					env: {
+						...process.env,
+						ANTHROPIC_BASE_URL: api.url,
+						ENABLE_CLAUDEAI_MCP_SERVERS: "0",
+						DISABLE_AUTO_COMPACT: "1",
+						CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+						CLAUDE_CODE_RESUME_INTERRUPTED_TURN: "1",
+						CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS: "0",
+					},
+				}),
+			});
+			watchdog = setTimeout(() => { stalled = true; q.close(); }, 10_000);
+			try {
+				for await (const msg of q) if (msg.type === "result") finish();
+			} catch (error) {
+				if (!stalled) throw error;
+			}
+			assert.ok(!stalled, `CC did not reach the API within 10s${awaitInitialize ? "" : " with stdin held; if it now reads initialize before an inline resume, --await-initialize may be unnecessary"}`);
+			assert.equal(requests.length, 1);
+			assert.ok(JSON.stringify(requests[0].messages).includes("INLINE-PROMPT-306"), "CC did not resume the inline prompt");
+			return { body: requests[0], disk: readFileSync(session.jsonlPath, "utf8") };
+		} finally {
+			clearInterval(gate);
+			clearTimeout(watchdog);
+			finish?.();
+			q?.close();
+			api.close();
+			deleteSession(session.sessionId, cwd, process.env.CLAUDE_CONFIG_DIR);
+		}
+	}
+	const hasProbe = (body) => (body.tools ?? []).some((t) => t.name === "mcp__custom-tools__probe");
+	try {
+		assert.ok(!hasProbe((await run(false)).body), "CC now reads initialize before an inline resume; --await-initialize may be unnecessary");
+		const { body, disk } = await run(true);
+		assert.ok(hasProbe(body), "--await-initialize did not keep the SDK MCP tools");
+		assert.ok(JSON.stringify(body.system).includes(marker), "--await-initialize did not keep the appended system prompt");
+		assert.ok(!JSON.stringify(body.messages).includes("No response requested.") && !disk.includes("No response requested."), "Claude Code inserted a synthetic reply (#274)");
+	} finally {
 		rmSync(cwd, { recursive: true, force: true });
 	}
 });

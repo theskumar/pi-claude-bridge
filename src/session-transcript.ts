@@ -1,9 +1,12 @@
 // CC's loader recovers parallel siblings by API message id and tool-use id,
 // not just parentUuid (2.1.308: bDt -> Zuo). Keep the physical prefix, including
 // siblings, snapshots and attachments; bridge changes always mint a fresh file.
-import { getSessionPath, parseJsonl, type JsonlRecord, type Session } from "cc-session-io";
+import { getSessionPath, parseJsonl, type JsonlRecord, type Session, type ToolResultBlock } from "cc-session-io";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
+import type { Message as PiMessage } from "@earendil-works/pi-ai";
+import { sanitizeToolId } from "./convert.js";
+import { digestMessage } from "./message-digests.js";
 import { validateRecording, type Recording, type SessionState } from "./session-sync.js";
 
 const AUDIT = new Set(["api-request", "api-request-shape", "api-request-blob"]);
@@ -24,9 +27,18 @@ export function readTranscript(state: Pick<SessionState, "ccSessionId" | "cwd">)
 	return records.filter((r) => !AUDIT.has(r.type)) as RecordEntry[];
 }
 
-/** -1 when absent: a record by its own uuid or a steer's queued_command source_uuid. */
+/** -1 when absent: a record by its own uuid or a steer's queued_command source_uuid.
+ * CC sends each block of a multi-block record (a non-streaming retry's reply) to
+ * the SDK as its own message, under the record's uuid with the last 12 hex digits
+ * replaced by the block index. */
 function findBoundary(records: readonly RecordEntry[], uuid: string): number {
-	return records.findIndex((r) => r.uuid === uuid || (r.type === "attachment" && r.attachment?.type === "queued_command" && r.attachment.source_uuid === uuid));
+	const exact = records.findIndex((r) => r.uuid === uuid || (r.type === "attachment" && r.attachment?.type === "queued_command" && r.attachment.source_uuid === uuid));
+	if (exact >= 0) return exact;
+	const block = Number.parseInt(uuid.slice(24), 16);
+	return records.findIndex((r) => {
+		const content = (r as { message?: { content?: unknown } }).message?.content;
+		return r.uuid?.startsWith(uuid.slice(0, 24)) && Array.isArray(content) && content.length > block;
+	});
 }
 
 function boundaryIndex(records: readonly RecordEntry[], uuid: string | null): number {
@@ -76,10 +88,34 @@ export function resolveRecordingCut(records: readonly RecordEntry[], recorded: R
 	return cut;
 }
 
+/** The block CC recorded for each tool result pi still holds unchanged (its
+ * digest is in the old recording), by pi tool call id. CC sends oversized
+ * output as a notice naming a saved file and an image with a block naming its
+ * saved path, while pi holds the full output: a rewrite from pi's form would
+ * send the model content it never saw. CC's key order also differs from ours. */
+export function recordedToolResults(records: readonly RecordEntry[], recordedDigests: readonly string[], messages: readonly PiMessage[]): Map<string, ToolResultBlock> {
+	const byId = new Map<string, ToolResultBlock>();
+	for (const record of records) {
+		const content = record.type === "user" ? (record.message as { content?: unknown } | undefined)?.content : undefined;
+		if (!Array.isArray(content)) continue;
+		for (const block of content) if (block?.type === "tool_result") byId.set(block.tool_use_id, block);
+	}
+	const unchanged = new Set(recordedDigests);
+	const ids = new Map<string, string>();
+	const results = new Map<string, ToolResultBlock>();
+	for (const message of messages) {
+		if (message.role !== "toolResult" || !unchanged.has(digestMessage(message))) continue;
+		const id = sanitizeToolId(message.toolCallId, ids);
+		if (byId.has(id)) results.set(message.toolCallId, byId.get(id)!);
+	}
+	return results;
+}
+
 /** The suffix was emitted independently, so link its first root to the kept
- * boundary. Every other field, including sibling parents, stays unchanged. */
+ * boundary without changing sibling parents. */
 export function savePrefixSession(session: Session, prefix: readonly JsonlRecord[], parentUuid: string): number {
-	const kept = prefix.map((record) => ({ ...record, sessionId: session.sessionId }));
+	// A copied checkpoint can make Claude Code resume another branch and skip the suffix (#297).
+	const kept = prefix.filter((record) => record.type !== "last-prompt").map((record) => ({ ...record, sessionId: session.sessionId }));
 	const suffix = session.records.map((record, index) => index === 0 ? { ...record, parentUuid } : record);
 	mkdirSync(dirname(session.jsonlPath), { recursive: true });
 	writeFileSync(session.jsonlPath, [...kept, ...suffix].map((record) => JSON.stringify(record) + "\n").join(""), { flag: "wx" });

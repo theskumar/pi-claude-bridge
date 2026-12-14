@@ -1,7 +1,7 @@
 // Content coverage shared by imports and live queries. A null boundary is only
 // an intentional import omission, never an unacknowledged live message.
 import type { Message as PiMessage } from "@earendil-works/pi-ai";
-import { repairWithOrigin, type Session, type ContentBlock, type UserContentBlock } from "cc-session-io";
+import { repairWithOrigin, type Session, type ContentBlock, type ToolResultBlock, type UserContentBlock } from "cc-session-io";
 import { convertPiMessages } from "./convert.js";
 import { digestMessage, digestMessages } from "./message-digests.js";
 import { placeCarriedAttachments, type CarriedAttachment } from "./attachments.js";
@@ -16,6 +16,9 @@ export interface SessionState extends Recording {
 	ccSessionId: string;
 	cwd: string;
 	model: string;
+	/** Digest of the system prompt append CC recorded for this session, which it
+	 *  replays on every resume until a full import. */
+	promptDigest: string;
 	dirtyTail: boolean;
 }
 
@@ -41,13 +44,26 @@ export function copyRecording(recorded: Recording = { digests: [], uuids: [], cu
 	return { digests: [...recorded.digests], uuids: [...recorded.uuids], cuttable: [...recorded.cuttable] };
 }
 
-export function compareHistory(priors: string[], recorded: Recording): { commonPrefix: number; cutCount: number; equal: boolean } {
+export function compareHistory(priors: readonly PiMessage[], recorded: Recording): { commonPrefix: number; cutCount: number; equal: boolean } {
 	validateRecording(recorded);
+	const digests = digestMessages(priors);
 	let commonPrefix = 0;
-	while (commonPrefix < priors.length && priors[commonPrefix] === recorded.digests[commonPrefix]) commonPrefix++;
+	while (commonPrefix < digests.length && digests[commonPrefix] === recorded.digests[commonPrefix]) commonPrefix++;
+	// A saved recording can mark a thinking-only reply cuttable even though CC drops it on load.
 	let cutCount = commonPrefix;
-	while (cutCount && !recorded.cuttable[cutCount - 1]) cutCount--;
+	while (cutCount) {
+		const prior = priors[cutCount - 1];
+		if (recorded.cuttable[cutCount - 1] && (prior.role !== "assistant" || visibleReply(prior.content))) break;
+		cutCount--;
+	}
 	return { commonPrefix, cutCount, equal: commonPrefix === priors.length && commonPrefix === recorded.digests.length };
+}
+
+/** Claude Code drops an assistant reply with no visible text and no tool call
+ * when it loads a transcript, so the bridge never cuts or resumes at one.
+ * Takes pi's blocks (`toolCall`) or Claude Code's (`tool_use`). */
+export function visibleReply(blocks: readonly { type: string; text?: string }[]): boolean {
+	return blocks.some((b) => (b.type === "text" && !!b.text?.trim()) || b.type === "toolCall" || b.type === "tool_use");
 }
 
 function updatePendingTools(pending: Set<string>, message: PiMessage): void {
@@ -59,15 +75,15 @@ function updatePendingTools(pending: Set<string>, message: PiMessage): void {
 
 /** Emit the repaired messages ourselves: importMessages hides the write mapping
  * and can emit two records for a mixed user message. Track the actual writes. */
-export function importHistory(session: Session, messages: PiMessage[], names?: Map<string, string>, carried: readonly CarriedAttachment[] = []): Recording {
-	const converted = convertPiMessages(messages, names);
+export function importHistory(session: Session, messages: PiMessage[], names?: Map<string, string>, carried: readonly CarriedAttachment[] = [], results?: ReadonlyMap<string, ToolResultBlock>): Recording {
+	const converted = convertPiMessages(messages, names, results);
 	const repaired = repairWithOrigin(converted.anthropicMessages);
 	const placed = placeCarriedAttachments(carried, repaired.messages);
-	const writes: { uuid: string; sources: number[]; pending: number }[] = [];
+	const writes: { uuid: string; sources: number[]; pending: number; invisible: boolean }[] = [];
 	const direct = new Set<number>();
 	const pending = new Set<string>();
 	let previousSources: number[] = [];
-	const emit = (uuid: string, sources: number[]) => writes.push({ uuid, sources, pending: pending.size });
+	const emit = (uuid: string, sources: number[], invisible = false) => writes.push({ uuid, sources, pending: pending.size, invisible });
 	for (const [i, message] of repaired.messages.entries()) {
 		const origin = repaired.origin[i];
 		const sources = origin === null ? previousSources : converted.origins[origin].filter((index) => {
@@ -78,15 +94,16 @@ export function importHistory(session: Session, messages: PiMessage[], names?: M
 		if (message.role === "assistant") {
 			const blocks: ContentBlock[] = typeof message.content === "string" ? [{ type: "text", text: message.content }] : message.content;
 			for (const block of blocks) if (block.type === "tool_use") pending.add(block.id);
-			emit(session.addAssistantMessage(blocks), sources);
+			emit(session.addAssistantMessage(blocks), sources, !visibleReply(blocks));
 		} else if (typeof message.content === "string") {
 			emit(session.addUserMessage(message.content), sources);
 		} else {
-			const results = message.content.filter((b) => b.type === "tool_result");
+			const results = message.content.filter((b): b is ToolResultBlock => b.type === "tool_result");
 			const rest = message.content.filter((b) => b.type !== "tool_result") as UserContentBlock[];
 			if (results.length) {
 				for (const block of results) pending.delete(block.tool_use_id);
-				emit(session.addToolResults(results.map((b) => ({ toolUseId: b.tool_use_id, content: b.content, isError: b.is_error }))), sources);
+				// Verbatim, so a block copied from CC keeps CC's key order.
+				emit(session.addToolResultBlocks(results), sources);
 			}
 			if (rest.length) emit(session.addUserMessage(rest), sources);
 		}
@@ -103,7 +120,7 @@ export function importHistory(session: Session, messages: PiMessage[], names?: M
 		for (let j = 0; j < writes.length; j++) if (writes[j].sources.includes(i)) boundary = Math.max(boundary, j);
 		const real = direct.has(i) && boundary >= 0;
 		recorded.uuids.push(real ? writes[boundary].uuid : null);
-		recorded.cuttable.push(real && piPending.size === 0 && writes[boundary].pending === 0 && !writes.slice(0, boundary + 1).some((w) => w.sources.some((index) => index > i)));
+		recorded.cuttable.push(real && !writes[boundary].invisible && piPending.size === 0 && writes[boundary].pending === 0 && !writes.slice(0, boundary + 1).some((w) => w.sources.some((index) => index > i)));
 	}
 	validateRecording(recorded);
 	return recorded;
@@ -143,15 +160,18 @@ export class LiveRecording {
 		this.nextIndex = this.recorded.digests.length;
 		for (const message of messages.slice(0, this.nextIndex)) updatePendingTools(this.outstanding, message);
 	}
-	/** Live equality includes pending slots: a missing acknowledgement neither
-	 * conceals a rewrite nor invalidates an unchanged tool continuation. */
-	continues(messages: PiMessage[]): boolean {
-		if (this.duplicated || messages.length < this.nextIndex) return false;
+	/** Where pi's live history first leaves this recording: a message index,
+	 * "duplicate" when CC holds a record no pi slot represents, or undefined while
+	 * the history still continues it. Live equality includes pending slots: a
+	 * missing acknowledgement neither conceals a rewrite nor invalidates an
+	 * unchanged tool continuation. */
+	divergence(messages: PiMessage[]): number | "duplicate" | undefined {
+		if (this.duplicated) return "duplicate";
 		for (let i = 0; i < this.nextIndex; i++) {
 			const digest = this.recorded.digests[i] ?? this.slots.get(i)?.digest;
-			if (digest === undefined || digestMessage(messages[i]) !== digest) return false;
+			if (digest === undefined || i >= messages.length || digestMessage(messages[i]) !== digest) return i;
 		}
-		return true;
+		return undefined;
 	}
 	/** A receipt binds to the exact slots it delivered. An index already covered,
 	 * or pending with other content, keeps its first snapshot; an identical
@@ -177,10 +197,10 @@ export class LiveRecording {
 		if (acknowledged) this.acknowledge(uuid);
 		else this.flush();
 	}
-	/** Repeated or unknown receipts are no-ops. */
-	acknowledge(uuid: string): void {
+	/** Repeated or unknown receipts are no-ops; returns whether this one was pending. */
+	acknowledge(uuid: string): boolean {
 		const steer = this.steers.get(uuid);
-		if (!steer) return;
+		if (!steer) return false;
 		this.steers.delete(uuid);
 		if (steer.overlaps) this.duplicate(steer.first);
 		for (const { index, slot } of steer.bound) {
@@ -192,10 +212,11 @@ export class LiveRecording {
 			slot.nonCuttable = steer.unsafe;
 		}
 		this.flush();
+		return true;
 	}
-	assistant(digest: string, toolCalls: string[], uuid?: string, resetTools = true): number {
+	assistant(digest: string, toolCalls: string[], uuid?: string, resetTools = true, nonCuttable = false): number {
 		const index = this.nextIndex++;
-		this.slots.set(index, { digest, uuid, toolCalls, assistant: true, resetTools });
+		this.slots.set(index, { digest, uuid, toolCalls, assistant: true, resetTools, nonCuttable });
 		this.flush();
 		return index;
 	}

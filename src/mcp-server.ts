@@ -39,7 +39,7 @@ import type { McpResult } from "./extract-tool-results.js";
 // silently pairing results to the wrong call, which is the intended tradeoff.
 const TOOL_USE_ID_META = "claudecode/toolUseId";
 
-export interface McpToolDef {
+interface McpToolDef {
 	name: string;
 	description: string;
 	inputSchema: unknown;
@@ -141,6 +141,7 @@ export function createToolServer(name: string, tools: McpToolDef[]) {
 	const byName = new Map(tools.map((tool) => [tool.name, tool]));
 	for (const tool of tools) assertObjectSchema(tool);
 
+	// Keep this synchronous: inline resumes rely on it (see "await-initialize" in index.ts, #306).
 	server.server.setRequestHandler(ListToolsRequestSchema, () => ({
 		tools: tools.map((tool) => {
 			const { schema, note } = flattenRootCombinators(tool.inputSchema as Record<string, unknown>);
