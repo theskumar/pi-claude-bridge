@@ -9,6 +9,9 @@
 
 ## Unreleased (fork)
 
+- **Fix: no "No response requested." replies in the Durable provider** — a prompt after a tool result or an unanswered message is now written into the import and resumed there, as the main path does (#274).
+- **Fix: the Durable provider passes "thinking off" on, and asks for thinking summaries when it is on.**
+- **Change: the Durable provider no longer sets `CLAUDE_CODE_ENTRYPOINT=cli`** — its requests carry the Agent SDK's own label. The extension path still sets it.
 - **Add: 1M context for Opus 5.6 and Sonnet 5.6** — measured on a Team plan; see `diag/CONTEXT-SIZE.md`.
 - **Merge: upstream 0.13.3** — pi's whole system prompt is forwarded and prompt capture is gone, so the fork's prompt-capture fixes (pi 1.9 `model` section order, skills under codemode "only", the never-loaded-bridge hint) are dropped with it. `provider.systemPromptMode` is replaced by upstream's `provider.systemPromptPreset`: `"replace"` becomes `systemPromptPreset: false`, which sends pi's whole prompt rather than the old projection. Rate-limit notices keep the fork's date for a reset on another day.
 - **Fix: a removed session cwd fails with its real cause** — when a session's cwd no longer exists, the Agent SDK's spawn fails with ENOENT and reports "native binary ... exists but failed to launch", blaming libc. pi-web causes this when it resumes a sub-agent whose isolation worktree it removed at the end of the previous run. The provider, summary and AskClaude paths now check the cwd before spawning, and fail the turn with a message that names the missing directory.

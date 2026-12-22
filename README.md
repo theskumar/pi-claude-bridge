@@ -175,7 +175,7 @@ Workaround: add `"CLAUDE_CODE_ENTRYPOINT": "pi-claude-bridge"` to `~/.pi/agent/a
 
 Risk: Anthropic hasn't said whether this weighting is intentional or whether overriding `CLAUDE_CODE_ENTRYPOINT` is allowed, so the bridge doesn't do it automatically.
 
-**This fork does:** every Claude Code subprocess gets `CLAUDE_CODE_ENTRYPOINT=cli`, applied after a credential's `env`, so the auth.json workaround above has no effect here.
+**This fork does, except in the Durable provider:** every other Claude Code subprocess gets `CLAUDE_CODE_ENTRYPOINT=cli`, applied after a credential's `env`, so the auth.json workaround above has no effect here.
 
 ### File snapshots in rewritten history can be lost
 
@@ -199,7 +199,7 @@ An exported `ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY`, or `ANTHROPIC_AUTH_TOKEN`
 
 This fork (`theskumar/pi-claude-bridge`) carries these on top of upstream:
 
-- `CLAUDE_CODE_ENTRYPOINT=cli` on every Claude Code subprocess (see [Faster 5-hour quota burn](#faster-5-hour-quota-burn-claude-code97074)).
+- `CLAUDE_CODE_ENTRYPOINT=cli` on every Claude Code subprocess except the Durable provider's (see [Faster 5-hour quota burn](#faster-5-hour-quota-burn-claude-code97074)).
 - Every module instance registers the provider at load, so pi-web's `/api/models` (a fresh registry per request, no session) always lists claude-bridge models.
 - A turn whose session cwd was deleted fails with the directory named, instead of the SDK's "native binary failed to launch".
 - Subscription quota snapshots over pi events: emit `subscription-limits:claude:read` with an `id`; the answer arrives on `subscription-limits:claude:result`.

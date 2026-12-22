@@ -7,6 +7,14 @@ import { MCP_TOOL_PREFIX } from "./tool-names.ts";
 
 export const PROVIDER_ID = "claude-bridge";
 
+/** Claude Code can read these as transcript records rather than an unanswered prompt. */
+export function canResumeInline(prompt: string | readonly { type: string; text?: string }[]): boolean {
+	const text = typeof prompt === "string" ? prompt : [...prompt].reverse().find((block) => block.type === "text")?.text ?? "";
+	return !text.trimStart().startsWith("/")
+		&& !/^\[Request interrupted by user(?: for tool use)?\]$/.test(text)
+		&& !/^<(?:bash-(?:input|stdout|stderr)|command-(?:name|message)|local-command-(?:stdout|stderr|caveat))>/.test(text);
+}
+
 export function sanitizeToolId(id: string, cache: Map<string, string>): string {
 	const existing = cache.get(id);
 	if (existing) return existing;

@@ -8,7 +8,8 @@ import { getModels } from "@earendil-works/pi-ai/compat";
 import { query, type EffortLevel } from "@anthropic-ai/claude-agent-sdk";
 import { createSession, deleteSession, repairToolPairing } from "cc-session-io";
 import { realpathSync } from "node:fs";
-import { convertPiMessages } from "./convert.ts";
+import { CC_CHILD_ENV } from "./cc-child.ts";
+import { canResumeInline, convertPiMessages } from "./convert.ts";
 import { createToolServer } from "./mcp-server.ts";
 import { applyLongContext, buildModels, claudeCodeModelId, type LongContextSettings } from "./models.ts";
 import { updateUsage } from "./usage.ts";
@@ -119,21 +120,39 @@ export function createDurableProvider(config: DurableProviderOptions): Provider 
 				const history = last?.role === "user" ? messages.slice(0, -1) : messages;
 				const converted = convertPiMessages(history, toSdk).anthropicMessages;
 				const cliModel = claudeCodeModelId(model, longContext);
-				const childEnv = {
-					...process.env, ...config.env, ...options.env,
-					...(config.claudeConfigDir ? { CLAUDE_CONFIG_DIR: config.claudeConfigDir } : {}),
-					ENABLE_CLAUDEAI_MCP_SERVERS: "0", DISABLE_AUTO_COMPACT: "1",
-					CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", CLAUDE_CODE_ENTRYPOINT: "cli",
-				};
-				if (converted.length) {
-					session = createSession({ projectPath: cwd, claudeDir: childEnv.CLAUDE_CONFIG_DIR, model: cliModel });
-					session.importMessages(repairToolPairing(converted));
-					session.save();
-				}
 				const prompt = last?.role === "user"
 					? convertPiMessages([last], toSdk).anthropicMessages[0].content
 					: "Continue from the recorded conversation and tool results. Do not repeat completed tool calls.";
+				const imported = repairToolPairing(converted);
+				// A stdin prompt after a user or tool-result record makes Claude Code insert a synthetic
+				// "No response requested." reply. Write the prompt into the import and resume it instead (#274).
+				// An alternate binary keeps the stdin path; it may not support this contract.
+				const inline = !config.pathToClaudeCodeExecutable && imported.at(-1)?.role === "user" && canResumeInline(prompt as any);
+				const childEnv: Record<string, string | undefined> = {
+					...process.env, ...config.env, ...options.env,
+					...(config.claudeConfigDir ? { CLAUDE_CONFIG_DIR: config.claudeConfigDir } : {}),
+					...CC_CHILD_ENV,
+					// Not relabelled as CLI use here: unset, the SDK stamps its own entrypoint.
+					CLAUDE_CODE_ENTRYPOINT: undefined,
+					CLAUDE_CODE_RESUME_PROMPT: undefined,
+					CLAUDE_CODE_RESUME_INTERRUPTED_TURN: inline ? "1" : undefined,
+					...(inline ? { CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS: "0" } : {}),
+				};
+				if (imported.length) {
+					session = createSession({ projectPath: cwd, claudeDir: childEnv.CLAUDE_CONFIG_DIR, model: cliModel });
+					session.importMessages(imported);
+					if (inline) session.addUserMessage(prompt as any);
+					session.save();
+				}
 				async function* input() {
+					if (inline) {
+						// Nothing to send, but ending the input would close the channel that serves the tools.
+						await new Promise<void>((resolve) => {
+							if (abort.signal.aborted) resolve();
+							else abort.signal.addEventListener("abort", () => resolve(), { once: true });
+						});
+						return;
+					}
 					yield { type: "user" as const, message: { role: "user" as const, content: prompt as any }, parent_tool_use_id: null, session_id: "" };
 				}
 				const levels: Record<string, EffortLevel> = { minimal: "low", low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max" };
@@ -141,14 +160,23 @@ export function createDurableProvider(config: DurableProviderOptions): Provider 
 				const mapped = options.reasoning && (override === undefined ? levels[options.reasoning] : override);
 				const system = getCurrentSystemMessage(context.messages);
 				const effort = mapped && ["low", "medium", "high", "xhigh", "max"].includes(mapped) ? mapped as EffortLevel : undefined;
+				// Pi sends no level when thinking is off, and Claude Code would then apply its own default (on).
+				const disableThinking = !options.reasoning && model.reasoning && (model.thinkingLevelMap as Record<string, string | null> | undefined)?.off !== null;
 				active = queryImpl({ prompt: input(), options: {
 					cwd, env: childEnv, model: cliModel, tools: [], mcpServers: { [SERVER]: server },
 					permissionMode: "bypassPermissions", allowDangerouslySkipPermissions: true,
 					abortController: abort, includePartialMessages: true, persistSession: false, maxTurns: 1,
 					settingSources: [], settings: { disableAllHooks: true, autoMemoryEnabled: false, claudeMdExcludes: ["**/CLAUDE.md", "**/AGENTS.md", "**/.claude/rules/**"], includeGitInstructions: false },
 					systemPrompt: (system && getSystemMessageText(system)) || "You are a helpful assistant. Use only the supplied tools.",
-					extraArgs: { "strict-mcp-config": null },
+					extraArgs: {
+						"strict-mcp-config": null,
+						// An inline resume must not reach the API before the tools are registered (#306).
+						...(inline ? { "await-initialize": null } : {}),
+						// Newer models omit thinking text unless asked for it.
+						...(effort ? { "thinking-display": "summarized" } : {}),
+					},
 					...(effort ? { effort } : {}),
+					...(disableThinking ? { thinking: { type: "disabled" as const } } : {}),
 					...(session ? { resume: session.sessionId } : {}),
 					...(config.pathToClaudeCodeExecutable ? { pathToClaudeCodeExecutable: config.pathToClaudeCodeExecutable } : {}),
 				} });

@@ -26,7 +26,9 @@ function setup(t, route = textFrames, extra = {}) {
 			close() { record.closed = true; },
 			async *[Symbol.asyncIterator]() {
 				record.prompt = [];
-				for await (const frame of request.prompt) record.prompt.push(frame);
+				// An inline resume sends nothing on stdin and keeps it open until the query closes.
+				record.inline = request.options.env.CLAUDE_CODE_RESUME_INTERRUPTED_TURN === "1";
+				if (!record.inline) for await (const frame of request.prompt) record.prompt.push(frame);
 				if (request.options.resume) {
 					const imported = openSession({ sessionId: request.options.resume, projectPath: request.options.cwd, claudeDir: request.options.env.CLAUDE_CONFIG_DIR });
 					record.history = imported.messages.map((record) => ({ role: record.message.role, content: record.message.content }));
@@ -107,7 +109,9 @@ test("tool results rebuild full history under a fresh session and delete the imp
 	assert.equal(a.history[3].content, "Also remember STEER");
 	assert.equal(existsSync(a.path), false);
 	assert.equal(existsSync(b.path), false);
-	assert.match(a.prompt[0].message.content, /Continue/);
+	assert.equal(a.inline, true);
+	assert.deepEqual(a.prompt, []);
+	assert.match(JSON.stringify(a.history.at(-1)), /Continue from the recorded/);
 });
 
 test("last user text/images sent exactly once and prior images survive import", async (t) => {
@@ -134,7 +138,8 @@ test("system section patches and tool changes replay without coding-agent sectio
 	assert.match(options.systemPrompt, /BASE/);
 	assert.ok(options.systemPrompt.indexOf("CHANGED") < options.systemPrompt.indexOf("SECOND"));
 	assert.doesNotMatch(options.systemPrompt, /OLD/);
-	assert.equal(s.requests[0].history.length, 1);
+	// "old" has no answer, so "new" is written into the import after it.
+	assert.deepEqual(s.requests[0].history.map(({ role }) => role), ["user", "user"]);
 });
 
 test("concurrent generations and factory restart do not share mirrors, captures or cwd", async (t) => {
@@ -214,4 +219,43 @@ test("compaction options accepted with explicit unsupported maxTokens diagnostic
 	assert.equal(answer.diagnostics[0].details.option, "maxTokens");
 	assert.equal(s.requests[0].request.options.effort, undefined);
 	assert.equal((await run(s, { messages: [user("hello")] }, { deferred: true })).message.stopReason, "error");
+});
+
+test("prompt goes inline only after a user or tool-result record", async (t) => {
+	const s = setup(t);
+	await run(s, { messages: [user("unanswered"), user("NEXT")] });
+	await run(s, { messages: [user("asked"), assistant([{ type: "text", text: "answered" }]), user("NEXT")] });
+	await run(s, { messages: [user("unanswered"), user("/compact")] });
+	const [inline, answered, slash] = s.requests;
+	assert.equal(inline.inline, true);
+	assert.equal(JSON.stringify(inline.history).split("NEXT").length, 2);
+	assert.equal(inline.request.options.env.CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS, "0");
+	for (const request of [answered, slash]) {
+		assert.equal(request.inline, false);
+		assert.equal(request.prompt.length, 1);
+	}
+	const alternate = setup(t, textFrames, { pathToClaudeCodeExecutable: "/other/claude" });
+	await run(alternate, { messages: [user("unanswered"), user("NEXT")] });
+	assert.equal(alternate.requests[0].inline, false);
+});
+
+test("thinking off is passed on, except to models that always think", async (t) => {
+	const s = setup(t);
+	const ask = { messages: [user("hello")] };
+	await run(s, ask);
+	await run(s, ask, { reasoning: "high" });
+	s.model = { ...s.model, thinkingLevelMap: { off: null } };
+	await run(s, ask);
+	const [off, high, always] = s.requests.map(({ request }) => request.options);
+	assert.deepEqual(off.thinking, { type: "disabled" });
+	assert.equal(high.thinking, undefined);
+	assert.equal(high.effort, "high");
+	assert.equal(high.extraArgs["thinking-display"], "summarized");
+	assert.equal(always.thinking, undefined);
+});
+
+test("requests are not relabelled as CLI use", async (t) => {
+	const s = setup(t, textFrames, { env: { CLAUDE_CODE_ENTRYPOINT: "cli" } });
+	await run(s, { messages: [user("hello")] });
+	assert.equal(s.requests[0].request.options.env.CLAUDE_CODE_ENTRYPOINT, undefined);
 });

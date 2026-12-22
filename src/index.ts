@@ -7,7 +7,7 @@ import { createSession, deleteSession, getSessionPath, type AssistantRecord } fr
 import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync, mkdirSync, readFileSync, realpathSync, statSync } from "fs";
 import { dirname } from "path";
-import { PROVIDER_ID, messageContentToText } from "./convert.js";
+import { PROVIDER_ID, canResumeInline, messageContentToText } from "./convert.js";
 import { QueryProcess } from "./query-process.js";
 import { readTranscript, recordedToolResults, resolveRecordingCut, savePrefixSession } from "./session-transcript.js";
 import { debugLogPath, diagLogPath } from "./log-paths.js";
@@ -277,14 +277,6 @@ function extractUserPrompt(messages: Context["messages"]): string | null {
 }
 
 type PromptBlock = Extract<ContentBlockParam, { type: "text" }> | { type: "image"; source: Base64ImageSource };
-
-/** Claude Code can read these as transcript records rather than an unanswered prompt. */
-function canResumeInline(prompt: string | PromptBlock[]): boolean {
-	const text = typeof prompt === "string" ? prompt : [...prompt].reverse().find((block) => block.type === "text")?.text ?? "";
-	return !text.trimStart().startsWith("/")
-		&& !/^\[Request interrupted by user(?: for tool use)?\]$/.test(text)
-		&& !/^<(?:bash-(?:input|stdout|stderr)|command-(?:name|message)|local-command-(?:stdout|stderr|caveat))>/.test(text);
-}
 
 /** Extract the current user turn, preserving images. Returns null if no images. */
 function extractUserPromptBlocks(messages: Context["messages"]): PromptBlock[] | null {
