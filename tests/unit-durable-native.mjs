@@ -1,7 +1,7 @@
 // Real SDK and Claude Code against a local API stub: what the Durable provider's requests hold.
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -66,4 +66,32 @@ for (const [name, messages, expected] of [
 	assert.ok(sent[0].body.tools.some((t) => t.name === "mcp__custom-tools__read"));
 	assert.notEqual(sent[0].body.thinking?.type, "enabled");
 	assert.doesNotMatch(sent[0].userAgent ?? "", /\bcli\)/);
+});
+
+test("each generation repeats the previous request and only adds to its end, so the prompt cache is reused", { timeout: 60_000 }, async () => {
+	const model = provider.getModels().find((m) => m.id === "claude-opus-5-5");
+	const step = (n) => [
+		{ ...call, content: [{ type: "text", text: `step ${n}` }, { ...call.content[0], id: `toolu_${n}` }] },
+		{ ...result, toolCallId: `toolu_${n}`, content: [{ type: "text", text: `RESULT-${n}` }] },
+	];
+	const done = { ...call, content: [{ type: "text", text: "done" }], stopReason: "stop" };
+	const history = [user("start"), ...step(1), ...step(2)];
+	const from = requests.length;
+	for (const messages of [history.slice(0, 1), history.slice(0, 3), history, [...history, done, user("next")]]) {
+		const answer = await provider.streamSimple(model, normalizeContext({ systemPrompt: "SYS", messages, tools: [tool] }), { reasoning: "low" }).result();
+		assert.equal(answer.stopReason, "stop", answer.errorMessage);
+	}
+	const blocks = ({ body }) => body.messages.flatMap(({ role, content }) =>
+		(typeof content === "string" ? [{ type: "text", text: content }] : content).map(({ cache_control, ...block }) => JSON.stringify({ role, ...block })));
+	const sent = requests.slice(from);
+	assert.equal(sent.length, 4);
+	for (let i = 1; i < sent.length; i++) {
+		const before = blocks(sent[i - 1]);
+		assert.deepEqual(blocks(sent[i]).slice(0, before.length), before, `request ${i} changed what request ${i - 1} sent`);
+		assert.deepEqual(sent[i].body.system, sent[i - 1].body.system);
+		assert.deepEqual(sent[i].body.tools, sent[i - 1].body.tools);
+		assert.ok(sent[i].body.messages.at(-1).content.at(-1).cache_control, "the newest block is not cached");
+	}
+	const left = readdirSync(join(root, "claude", "projects"), { recursive: true }).filter((name) => name.endsWith(".jsonl"));
+	assert.deepEqual(left, [], "session files left behind");
 });

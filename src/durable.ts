@@ -1,13 +1,14 @@
 /** Native transcript provider for Durable hosts. No CLI extension or shared query state. */
 import {
 	createAssistantMessageEventStream, createProvider, getCurrentSystemMessage, getCurrentTools,
-	getSystemMessageText, type AssistantMessage, type Model, type Provider,
+	getSystemMessageText, type AssistantMessage, type Message, type Model, type Provider,
 	type SimpleStreamOptions, type TranscriptContext,
 } from "@earendil-works/pi-ai";
 import { getModels } from "@earendil-works/pi-ai/compat";
 import { query, type EffortLevel } from "@anthropic-ai/claude-agent-sdk";
-import { createSession, deleteSession, repairToolPairing } from "cc-session-io";
-import { realpathSync } from "node:fs";
+import { createSession, deleteSession, getSessionPath, repairToolPairing, type ImportAttachment } from "cc-session-io";
+import { randomUUID } from "node:crypto";
+import { readFileSync, realpathSync } from "node:fs";
 import { CC_CHILD_ENV } from "./cc-child.ts";
 import { canResumeInline, convertPiMessages } from "./convert.ts";
 import { createToolServer } from "./mcp-server.ts";
@@ -29,6 +30,37 @@ function withAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
 export const DURABLE_PROVIDER_ID = "claude-bridge-durable";
 const SERVER = "custom-tools";
 const PREFIX = `mcp__${SERVER}__`;
+const CONTINUE = "Continue from the recorded conversation and tool results. Do not repeat completed tool calls.";
+
+/**
+ * The history as earlier generations sent it: each one that ended at tool results was asked with CONTINUE after
+ * them. Without it, the request departs from what was cached and the whole conversation is written again.
+ */
+function withContinuations(messages: Message[]): Message[] {
+	return messages.flatMap((message, index) =>
+		message.role === "toolResult" && messages[index + 1]?.role === "assistant"
+			? [message, { role: "user" as const, content: CONTINUE, timestamp: message.timestamp }]
+			: [message]);
+}
+
+type ContextRecord = ImportAttachment["attachment"];
+const CONTEXT_RECORDS = new Set(["environment", "model", "session_context", "date"]);
+
+/**
+ * The context records Claude Code wrote into a session: folder, model, account and date. An import without them gets
+ * them announced after the newest message, under the conversation's only cache marker, where they move on every
+ * generation and nothing before them is reused. Copied as written, since Claude Code announces any that differ again.
+ */
+function readContextRecords(path: string): ContextRecord[] | undefined {
+	const latest = new Map<string, ContextRecord>();
+	for (const line of readFileSync(path, "utf8").split("\n")) {
+		if (!line.includes('"attachment"')) continue;
+		let attachment: ContextRecord | undefined;
+		try { attachment = JSON.parse(line).attachment; } catch { continue; } // a line cut short by the kill
+		if (attachment && CONTEXT_RECORDS.has(attachment.type)) latest.set(attachment.type, attachment);
+	}
+	return latest.size === CONTEXT_RECORDS.size ? [...latest.values()] : undefined;
+}
 
 export interface DurableProviderOptions {
 	/** Required, explicit working directory. A resolver can select by host sessionId. Never calls chdir. */
@@ -58,6 +90,8 @@ export function createDurableProvider(config: DurableProviderOptions): Provider 
 	const models = applyLongContext(buildModels(config.models ?? getModels("anthropic")), longContext)
 		.map((model) => ({ ...model, api: DURABLE_PROVIDER_ID, provider: DURABLE_PROVIDER_ID, baseUrl: DURABLE_PROVIDER_ID }));
 	const queryImpl = config.query ?? query;
+	/** Context records by folder, account directory, model and day, learned from the first generation of each. */
+	const contextRecords = new Map<string, ContextRecord[]>();
 
 	const streamSimple = (model: Model<string>, context: TranscriptContext, options: SimpleStreamOptions = {}) => {
 		const stream = createAssistantMessageEventStream();
@@ -79,6 +113,11 @@ export function createDurableProvider(config: DurableProviderOptions): Provider 
 			let active: ReturnType<typeof query> | undefined;
 			let server: ReturnType<typeof createToolServer> | undefined;
 			let failure: unknown;
+			let claudeDir: string | undefined;
+			let projectPath = "";
+			let recordsKey = "";
+			/** The session to read the context records from: Claude Code keeps its file until they are read. */
+			let learning: string | undefined;
 			try {
 				abort.signal.throwIfAborted();
 				if (!Number.isFinite(timeout) || timeout <= 0 || timeout > 2_147_483_647) throw new Error("timeoutMs must be between 0 and 2147483647 milliseconds (exclusive of 0)");
@@ -118,11 +157,11 @@ export function createDurableProvider(config: DurableProviderOptions): Provider 
 				// Keep the last user input out of the imported history so it is sent exactly once.
 				const last = messages.at(-1);
 				const history = last?.role === "user" ? messages.slice(0, -1) : messages;
-				const converted = convertPiMessages(history, toSdk).anthropicMessages;
+				const converted = convertPiMessages(withContinuations(history as Message[]), toSdk).anthropicMessages;
 				const cliModel = claudeCodeModelId(model, longContext);
 				const prompt = last?.role === "user"
 					? convertPiMessages([last], toSdk).anthropicMessages[0].content
-					: "Continue from the recorded conversation and tool results. Do not repeat completed tool calls.";
+					: CONTINUE;
 				const imported = repairToolPairing(converted);
 				// A stdin prompt after a user or tool-result record makes Claude Code insert a synthetic
 				// "No response requested." reply. Write the prompt into the import and resume it instead (#274).
@@ -138,9 +177,17 @@ export function createDurableProvider(config: DurableProviderOptions): Provider 
 					CLAUDE_CODE_RESUME_INTERRUPTED_TURN: inline ? "1" : undefined,
 					...(inline ? { CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS: "0" } : {}),
 				};
+				claudeDir = childEnv.CLAUDE_CONFIG_DIR;
+				projectPath = cwd;
+				recordsKey = JSON.stringify([cwd, claudeDir, cliModel, new Date().toDateString()]);
+				const known = contextRecords.get(recordsKey);
+				if (!known && !config.query) learning = randomUUID();
 				if (imported.length) {
-					session = createSession({ projectPath: cwd, claudeDir: childEnv.CLAUDE_CONFIG_DIR, model: cliModel });
-					session.importMessages(imported);
+					session = createSession({ projectPath: cwd, claudeDir, model: cliModel, ...(learning ? { sessionId: learning } : {}) });
+					const first = imported.findIndex((message) => message.role === "user");
+					session.importMessages(imported, first < 0 || !known ? undefined : {
+						attachments: known.map((attachment) => ({ afterIndex: first, attachment })),
+					});
 					if (inline) session.addUserMessage(prompt as any);
 					session.save();
 				}
@@ -165,7 +212,7 @@ export function createDurableProvider(config: DurableProviderOptions): Provider 
 				active = queryImpl({ prompt: input(), options: {
 					cwd, env: childEnv, model: cliModel, tools: [], mcpServers: { [SERVER]: server },
 					permissionMode: "bypassPermissions", allowDangerouslySkipPermissions: true,
-					abortController: abort, includePartialMessages: true, persistSession: false, maxTurns: 1,
+					abortController: abort, includePartialMessages: true, persistSession: learning !== undefined, maxTurns: 1,
 					settingSources: [], settings: { disableAllHooks: true, autoMemoryEnabled: false, claudeMdExcludes: ["**/CLAUDE.md", "**/AGENTS.md", "**/.claude/rules/**"], includeGitInstructions: false },
 					systemPrompt: (system && getSystemMessageText(system)) || "You are a helpful assistant. Use only the supplied tools.",
 					extraArgs: {
@@ -177,7 +224,7 @@ export function createDurableProvider(config: DurableProviderOptions): Provider 
 					},
 					...(effort ? { effort } : {}),
 					...(disableThinking ? { thinking: { type: "disabled" as const } } : {}),
-					...(session ? { resume: session.sessionId } : {}),
+					...(session ? { resume: session.sessionId } : learning ? { sessionId: learning } : {}),
 					...(config.pathToClaudeCodeExecutable ? { pathToClaudeCodeExecutable: config.pathToClaudeCodeExecutable } : {}),
 				} });
 				stream.push({ type: "start", partial: output });
@@ -268,7 +315,12 @@ export function createDurableProvider(config: DurableProviderOptions): Provider 
 				abort.abort();
 				try { if (active?.[Symbol.asyncDispose]) await active[Symbol.asyncDispose](); } catch (error) { failure ??= error; }
 				try { await server?.instance.close(); } catch (error) { failure ??= error; }
-				try { if (session) deleteSession(session.sessionId, session.projectPath, config.claudeConfigDir ?? options.env?.CLAUDE_CONFIG_DIR ?? config.env?.CLAUDE_CONFIG_DIR ?? process.env.CLAUDE_CONFIG_DIR); } catch (error) { failure ??= error; }
+				if (learning && !failure) try {
+					const records = readContextRecords(getSessionPath(learning, projectPath, claudeDir));
+					if (records) contextRecords.set(recordsKey, records);
+				} catch { /* unread: the next generation tries again, at the cost of its cache */ }
+				const imported = session?.sessionId ?? learning;
+				try { if (imported) deleteSession(imported, projectPath, claudeDir); } catch (error) { failure ??= error; }
 				clearTimeout(timer);
 				options.signal?.removeEventListener("abort", cancel);
 			}
