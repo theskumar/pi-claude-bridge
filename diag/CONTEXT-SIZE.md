@@ -123,6 +123,11 @@ reports the same max output as each Fable sibling: 128K for Mythos 5.2 and
 Fable 5.2, 64K for Mythos 5.1 and Fable 5.1. Mythos is access-gated, so the
 Pro columns can only be filled by an account in one of Anthropic's programs.
 
+Measured 2026-12-22, Team with Extra Usage enabled (Claude Agent SDK 0.3.321;
+`isUsingOverage: false` on every request): `claude-opus-5-6` serves 200K bare and
+1M with `[1m]`; `claude-sonnet-5-6` serves 1M either way. 128K max output for
+both. Not measured on Pro or Max, or with Extra Usage off.
+
 † **Inferred, not directly measured.** The Pro-credits-off run predates
 error-field capture; its three rejected `[1m]` rows have no recorded HTTP status
 or error text. `opus-4-6[1m]` was confirmed 429 via a separate one-off dump;
