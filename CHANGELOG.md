@@ -1,5 +1,12 @@
 # Changelog
 
+## UNRELEASED
+
+- **Fix: cut resolution keeps a sibling attachment sharing a parent** — Raised in #327; not seen in real transcripts. Thanks @Oskii.
+- **Fix: no 400 loop when the last turn converts to nothing (#248)** — A rebuilt session whose tail was thinking from another provider, or a reply cut off mid-thought, ended on a placeholder the API rejects, and every retry failed the same way. That turn is now dropped, in the provider and in AskClaude. Thanks @vnetmx.
+- **Add: `provider.disableAllHooks` (#269, #317)** — Stops Claude Code from running your `~/.claude/settings.json` and plugin hooks inside bridge turns, for setups where a pi extension runs them instead. Thanks @novarii and @voiji.
+- **Add: `provider.userSettings: false` skips `~/.claude/settings.json` (#252)** — Claude Code then runs bridge turns without the user's hooks, plugins, `env` and `apiKeyHelper`; defaults to `true` for backward compatibility. Thanks @Nyuuk.
+
 ## Unreleased (fork)
 
 - **Merge: upstream 0.13.3** — pi's whole system prompt is forwarded and prompt capture is gone, so the fork's prompt-capture fixes (pi 1.9 `model` section order, skills under codemode "only", the never-loaded-bridge hint) are dropped with it. `provider.systemPromptMode` is replaced by upstream's `provider.systemPromptPreset`: `"replace"` becomes `systemPromptPreset: false`, which sends pi's whole prompt rather than the old projection. Rate-limit notices keep the fork's date for a reset on another day.
