@@ -237,6 +237,44 @@ test("prompt goes inline only after a user or tool-result record", async (t) => 
 	const alternate = setup(t, textFrames, { pathToClaudeCodeExecutable: "/other/claude" });
 	await run(alternate, { messages: [user("unanswered"), user("NEXT")] });
 	assert.equal(alternate.requests[0].inline, false);
+	const capable = setup(t, textFrames, { pathToClaudeCodeExecutable: "/other/claude", resumeInline: true });
+	await run(capable, { messages: [user("unanswered"), user("NEXT")] });
+	assert.equal(capable.requests[0].inline, true);
+});
+
+const init = { type: "system", subtype: "init", apiKeySource: "none" };
+const limits = (info) => ({ type: "rate_limit_event", rate_limit_info: { status: "allowed", isUsingOverage: false, overageInUse: false, ...info } });
+
+test("an answer billed to usage credits fails when asked to, also one that calls tools", async (t) => {
+	const tools = fixtures("parallel-tools").filter((frame) => frame.type !== "rate_limit_event" && frame.subtype !== "init");
+	const stop = tools.findIndex((frame) => frame.event?.type === "message_stop") + 1;
+	const answered = (info) => () => [init, ...tools.slice(0, stop), limits(info), ...tools.slice(stop)];
+	const ask = { messages: [user("read")], tools: [tool] };
+	for (const info of [{ overageInUse: true }, { isUsingOverage: true }]) {
+		const { message } = await run(setup(t, answered(info), { stopOnUsageCredits: true }), ask);
+		assert.equal(message.stopReason, "error");
+		assert.match(message.errorMessage, /billing/);
+	}
+	assert.equal((await run(setup(t, answered({}), { stopOnUsageCredits: true }), ask)).message.stopReason, "toolUse");
+	assert.equal((await run(setup(t, answered({ overageInUse: true })), ask)).message.stopReason, "toolUse");
+});
+
+test("redacted thinking is kept as redacted instead of failing the answer", async (t) => {
+	const event = (event) => ({ type: "stream_event", event });
+	const s = setup(t, () => [
+		event({ type: "message_start", message: { id: "m", model: "claude-sonnet-4-6", usage: { input_tokens: 1, output_tokens: 1 } } }),
+		event({ type: "content_block_start", index: 0, content_block: { type: "redacted_thinking", data: "SEALED" } }),
+		event({ type: "content_block_stop", index: 0 }),
+		event({ type: "content_block_start", index: 1, content_block: { type: "text", text: "" } }),
+		event({ type: "content_block_delta", index: 1, delta: { type: "text_delta", text: "OK" } }),
+		event({ type: "content_block_stop", index: 1 }),
+		event({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 2 } }),
+		event({ type: "message_stop" }),
+		{ type: "result", subtype: "success", is_error: false, result: "OK", usage: { input_tokens: 1, output_tokens: 2 } },
+	]);
+	const { message } = await run(s, { messages: [user("hi")] });
+	assert.equal(message.stopReason, "stop", message.errorMessage);
+	assert.deepEqual(message.content[0], { type: "thinking", thinking: "[Reasoning redacted]", thinkingSignature: "SEALED", redacted: true });
 });
 
 test("thinking off is passed on, except to models that always think", async (t) => {

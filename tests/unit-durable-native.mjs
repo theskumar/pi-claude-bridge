@@ -34,7 +34,9 @@ const server = createServer(async (request, response) => {
 let provider;
 before(async () => {
 	await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-	provider = createDurableProvider({ cwd, claudeConfigDir: join(root, "claude"), timeoutMs: 30_000, env: {
+	// CLAUDE_BRIDGE_TEST_EXECUTABLE runs these against another Claude Code than the SDK's own.
+	const executable = process.env.CLAUDE_BRIDGE_TEST_EXECUTABLE;
+	provider = createDurableProvider({ ...(executable ? { pathToClaudeCodeExecutable: executable, resumeInline: true } : {}), cwd, claudeConfigDir: join(root, "claude"), timeoutMs: 30_000, env: {
 		ANTHROPIC_BASE_URL: `http://127.0.0.1:${server.address().port}`, ANTHROPIC_API_KEY: "offline-test", DISABLE_TELEMETRY: "1", DISABLE_ERROR_REPORTING: "1",
 	} });
 });
@@ -63,6 +65,7 @@ for (const [name, messages, expected] of [
 	const text = JSON.stringify(sent[0].body.messages);
 	for (const part of expected) assert.equal(text.split(part).length, 2, `${part} once`);
 	assert.doesNotMatch(text, /No response requested/);
+	assert.doesNotMatch(text, /You have no tools/);
 	assert.ok(sent[0].body.tools.some((t) => t.name === "mcp__custom-tools__read"));
 	assert.notEqual(sent[0].body.thinking?.type, "enabled");
 	assert.doesNotMatch(sent[0].userAgent ?? "", /\bcli\)/);

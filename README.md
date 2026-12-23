@@ -230,7 +230,8 @@ registerDurableProvider(models, {
 The session ID is the host's provider identity, not necessarily its conversation ID.
 A resolver can return a promise. Each query gets its own cwd; the provider never calls `process.chdir()`.
 
-Other options: `claudeConfigDir`, `pathToClaudeCodeExecutable`, child-only `env`, `timeoutMs` (default 120000),
+Other options: `claudeConfigDir`, `pathToClaudeCodeExecutable` (with `resumeInline: true` if it is 2.1.321 or newer), `stopOnUsageCredits`
+(fail an answer billed to Extra Usage), child-only `env`, `timeoutMs` (default 120000),
 `longContext` (same model-window policy as the CLI provider), and `models` (catalog restriction).
 Configuration is explicit; this entry does not load `claude-bridge.json` or activate CLI extensions.
 The coding-agent peer is optional for this entry. pi-ai remains required.

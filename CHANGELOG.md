@@ -9,6 +9,10 @@
 
 ## Unreleased (fork)
 
+- **Add: `resumeInline` for the Durable provider** — lets another Claude Code than the SDK's own, such as the installed one, keep the prompt cache on tool turns.
+- **Add: `stopOnUsageCredits` for the Durable provider** — fails an answer that was billed to Extra Usage, so the host sends no more.
+- **Change: the Durable provider leaves out Claude Code's environment note** — it described the import folder, and 2.1.353 used it to tell the model it had no tools. Versions that ignore the switch still send it.
+- **Fix: redacted thinking no longer fails an answer in the Durable provider.**
 - **Fix: no "No response requested." replies in the Durable provider** — a prompt after a tool result or an unanswered message is now written into the import and resumed there, as the main path does (#274).
 - **Fix: the Durable provider passes "thinking off" on, and asks for thinking summaries when it is on.**
 - **Change: the Durable provider no longer sets `CLAUDE_CODE_ENTRYPOINT=cli`** — its requests carry the Agent SDK's own label. The extension path still sets it.

@@ -62,12 +62,24 @@ function readContextRecords(path: string): ContextRecord[] | undefined {
 	return latest.size === CONTEXT_RECORDS.size ? [...latest.values()] : undefined;
 }
 
+/** How long an answer that calls tools waits for its billing report, which follows its end by about 40 ms. */
+const BILLING_WAIT_MS = 1_000;
+
+/** Whether a request was billed to usage credits: `overageInUse` alone says so when no plan limit was rejected. */
+const usedCredits = (info: { isUsingOverage?: boolean; overageInUse?: boolean } | undefined) =>
+	info?.isUsingOverage === true || info?.overageInUse === true;
+
 export interface DurableProviderOptions {
 	/** Required, explicit working directory. A resolver can select by host sessionId. Never calls chdir. */
 	cwd: string | ((request: { sessionId?: string; context: TranscriptContext }) => string | Promise<string>);
 	/** Claude authentication/config directory. Defaults to the SDK's normal directory. */
 	claudeConfigDir?: string;
 	pathToClaudeCodeExecutable?: string;
+	/**
+	 * Whether that executable can resume a session at its unanswered prompt, as the SDK's own can. Without it, every
+	 * tool result is followed by a synthetic reply and the prompt cache is missed. Default: only the SDK's own.
+	 */
+	resumeInline?: boolean;
 	/** Child-only environment. Security settings below cannot be overridden. */
 	env?: Record<string, string | undefined>;
 	longContext?: Partial<LongContextSettings>;
@@ -75,6 +87,11 @@ export interface DurableProviderOptions {
 	models?: Model<string>[];
 	/** SDK injection for contract tests. Not a tool execution callback. */
 	query?: typeof query;
+	/**
+	 * Fail an answer that was billed to usage credits (Extra Usage) instead of the plan. That answer is already
+	 * charged; failing it keeps the host from sending more. The error says "billing", which pi never retries.
+	 */
+	stopOnUsageCredits?: boolean;
 	/** Whole-generation deadline, including SDK startup. Default 120 seconds. */
 	timeoutMs?: number;
 }
@@ -165,8 +182,8 @@ export function createDurableProvider(config: DurableProviderOptions): Provider 
 				const imported = repairToolPairing(converted);
 				// A stdin prompt after a user or tool-result record makes Claude Code insert a synthetic
 				// "No response requested." reply. Write the prompt into the import and resume it instead (#274).
-				// An alternate binary keeps the stdin path; it may not support this contract.
-				const inline = !config.pathToClaudeCodeExecutable && imported.at(-1)?.role === "user" && canResumeInline(prompt as any);
+				// An alternate binary keeps the stdin path unless `resumeInline` says it supports this contract.
+				const inline = (config.resumeInline ?? !config.pathToClaudeCodeExecutable) && imported.at(-1)?.role === "user" && canResumeInline(prompt as any);
 				const childEnv: Record<string, string | undefined> = {
 					...process.env, ...config.env, ...options.env,
 					...(config.claudeConfigDir ? { CLAUDE_CONFIG_DIR: config.claudeConfigDir } : {}),
@@ -174,6 +191,9 @@ export function createDurableProvider(config: DurableProviderOptions): Provider 
 					// Not relabelled as CLI use here: unset, the SDK stamps its own entrypoint.
 					CLAUDE_CODE_ENTRYPOINT: undefined,
 					CLAUDE_CODE_RESUME_PROMPT: undefined,
+					// The note describes this process's folder, not the host's. Newer versions also say in it, on an
+					// inline resume, that there are no tools: false, and it moves on every generation, missing the cache.
+					CLAUDE_CODE_DISABLE_ENVIRONMENT_INFO: "1",
 					CLAUDE_CODE_RESUME_INTERRUPTED_TURN: inline ? "1" : undefined,
 					...(inline ? { CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS: "0" } : {}),
 				};
@@ -230,6 +250,15 @@ export function createDurableProvider(config: DurableProviderOptions): Provider 
 				stream.push({ type: "start", partial: output });
 				let sawStreaming = false;
 				let completed = false;
+				/** Only a subscription login reports how a request was billed. */
+				let subscription = false;
+				let billed = false;
+				const checkBilling = (frame: any) => {
+					if (frame?.type !== "rate_limit_event") return;
+					billed = true;
+					if (config.stopOnUsageCredits && usedCredits(frame.rate_limit_info))
+						throw new Error("Claude Code billing: this answer was charged to usage credits (Extra Usage) instead of your plan, so the session stopped. To rule charges out, turn usage credits off at claude.ai/settings/usage.");
+				};
 				const json = new Map<number, string>();
 				const iterator = active[Symbol.asyncIterator]();
 				while (true) {
@@ -238,6 +267,8 @@ export function createDurableProvider(config: DurableProviderOptions): Provider 
 					const frame = next.value;
 					abort.signal.throwIfAborted();
 					if (options.onProviderStreamEvent) await withAbort(Promise.resolve(options.onProviderStreamEvent(frame, model)), abort.signal);
+					checkBilling(frame);
+					if (frame.type === "system" && frame.subtype === "init") subscription = frame.apiKeySource === "none";
 					if (frame.type === "stream_event") {
 						sawStreaming = true;
 						const event = frame.event;
@@ -252,6 +283,9 @@ export function createDurableProvider(config: DurableProviderOptions): Provider 
 								stream.push({ type: "text_start", contentIndex: event.index, partial: output });
 							} else if (block.type === "thinking") {
 								output.content[event.index] = { type: "thinking", thinking: block.thinking, thinkingSignature: block.signature };
+								stream.push({ type: "thinking_start", contentIndex: event.index, partial: output });
+							} else if (block.type === "redacted_thinking") {
+								output.content[event.index] = { type: "thinking", thinking: "[Reasoning redacted]", thinkingSignature: block.data, redacted: true };
 								stream.push({ type: "thinking_start", contentIndex: event.index, partial: output });
 							} else if (block.type === "tool_use") {
 								const name = bySdkName.get(block.name);
@@ -288,7 +322,19 @@ export function createDurableProvider(config: DurableProviderOptions): Provider 
 							completed = true;
 							if (output.content.some((block) => block.type === "toolCall")) {
 								output.stopReason = "toolUse";
-								break; // full parallel-call response captured; never let CC execute the round
+								// The full parallel-call response is captured. The handlers hold CC until the abort, so
+								// waiting for the billing report never lets it execute the round.
+								const until = Date.now() + BILLING_WAIT_MS;
+								while (config.stopOnUsageCredits && subscription && !billed && Date.now() < until) {
+									let wait: ReturnType<typeof setTimeout> | undefined;
+									const late = await withAbort(Promise.race([
+										iterator.next(),
+										new Promise<undefined>((resolve) => { wait = setTimeout(() => resolve(undefined), until - Date.now()); }),
+									]).finally(() => clearTimeout(wait)), abort.signal);
+									if (!late || late.done) break;
+									checkBilling(late.value);
+								}
+								break;
 							}
 						}
 					} else if (frame.type === "assistant" && !sawStreaming) {
@@ -297,6 +343,7 @@ export function createDurableProvider(config: DurableProviderOptions): Provider 
 						for (const block of frame.message.content) {
 							if (block.type === "text") output.content.push({ type: "text", text: block.text });
 							else if (block.type === "thinking") output.content.push({ type: "thinking", thinking: block.thinking, thinkingSignature: block.signature });
+							else if (block.type === "redacted_thinking") output.content.push({ type: "thinking", thinking: "[Reasoning redacted]", thinkingSignature: block.data, redacted: true });
 						}
 						updateUsage(output, frame.message.usage, model);
 						completed = true;
