@@ -126,9 +126,10 @@ describe("tool-message integration", () => {
 		});
 		await waitForEvent("agent_end");
 		const text = collector.stop();
-		// All three tools should have their results in the response
-		const matches = (text.match(/slowtool completed/gi) || []).length;
-		assert.ok(matches >= 3, `Expected 3 SlowTool results, found ${matches}: ${text.slice(0, 300)}`);
+		// All three results should be in the response. Matched by duration, which only the results give in
+		// milliseconds: the model rewords the rest ("SlowTool (seconds=3): completed after 3000ms").
+		const missing = ["3000", "4000", "5000"].filter((ms) => !new RegExp(`\\b${ms}\\s*ms\\b`, "i").test(text.replace(/(\d),(\d)/g, "$1$2")));
+		assert.deepEqual(missing, [], `SlowTool results missing from: ${text.slice(0, 300)}`);
 		// Delivery only forwards a steer when the trailing message is a user message.
 		// Pi injects drained steers between tool results too (see extract-tool-results),
 		// and in that shape the steer would be dropped and the cursor advanced past it,

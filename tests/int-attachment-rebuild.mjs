@@ -86,7 +86,8 @@ async function ask(sid) {
 	let out = "";
 	for await (const m of query({
 		prompt: ASK,
-		options: { resume: sid, model: MODEL, cwd: CWD, permissionMode: "bypassPermissions" },
+		// No tools: with them Claude searches the disk for the fixture and reads the token there.
+		options: { resume: sid, model: MODEL, cwd: CWD, permissionMode: "bypassPermissions", tools: [], strictMcpConfig: true },
 	})) {
 		if (m.type === "assistant") {
 			for (const block of m.message?.content ?? []) if (block.type === "text") out += block.text;
@@ -96,8 +97,6 @@ async function ask(sid) {
 }
 
 test("an @file attachment survives a rebuild and reaches Claude", { timeout: 180_000 }, async () => {
-	// The fixture lives outside the repo so CC cannot read it off disk and answer
-	// without the attachment — the file path in the prompt is a temp dir.
 	const dir = mkdtempSync(join(tmpdir(), "cc-attachment-"));
 	const sid = randomUUID();
 	try {
